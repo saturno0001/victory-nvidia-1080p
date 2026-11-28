@@ -523,6 +523,158 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Wraps the four fragments of a split FSPX compute descriptor in ACCC.
+/// The regular parser and translator then see the same packet and code.
+/// The optional inline layout comes from a verified root signature.
+pub fn fspx_compute_container(
+    packet: &[u8],
+    pipeline_meta: &[u8],
+    code: &[u8],
+    program_meta: &[u8],
+    inline: Option<crate::RootParam>,
+) -> Result<Vec<u8>, ShaderError> {
+    use crate::dxbc::{u16_at, u32_at};
+    if packet.len() != 28 || pipeline_meta.len() != 20 {
+        return Err(ShaderError::Malformed("invalid split FSPX packet or pipeline metadata size"));
+    }
+    if code.is_empty() || code.len() > 16 << 20 || !code.len().is_multiple_of(4) {
+        return Err(ShaderError::Malformed("invalid split FSPX code size"));
+    }
+    if program_meta.len() < 24
+        || program_meta.len() > 16 << 20
+        || !(program_meta.len() - 24).is_multiple_of(32)
+        || u32_at(program_meta, 0)? != 0x403
+        || u32_at(program_meta, 4)? as usize != program_meta.len() - 20
+        || u32_at(program_meta, 8)? as usize != code.len() / 4
+    {
+        return Err(ShaderError::Malformed("invalid split FSPX program metadata"));
+    }
+    let x = u32::from(u16_at(packet, 12)?);
+    let y = u32::from(u16_at(packet, 14)?);
+    let z = u32::from(u16_at(packet, 16)?);
+    if !(1..=1024).contains(&x)
+        || !(1..=1024).contains(&y)
+        || !(1..=64).contains(&z)
+        || x * y * z > 1024
+    {
+        return Err(ShaderError::Malformed("invalid split FSPX thread group"));
+    }
+    let mut inline_bytes = [0u8; 8];
+    let count = if let Some(root) = inline {
+        let sgprs = u8::try_from(root.sgprs)
+            .map_err(|_| ShaderError::Malformed("invalid inline FSPX constant width"))?;
+        if root.root != crate::RootType::Constants || root.table_offset_dwords != 0 {
+            return Err(ShaderError::Malformed("invalid inline FSPX constants"));
+        }
+        inline_bytes[..3].copy_from_slice(&[root.slot, root.user_data, sgprs]);
+        inline_bytes[4..].copy_from_slice(&root.base_register.to_le_bytes());
+        5
+    } else {
+        4
+    };
+    let parts = [
+        (0u32, packet),
+        (1, pipeline_meta),
+        (6, code),
+        (7, program_meta),
+        (crate::native::FSPX_INLINE_CONSTANTS, inline_bytes.as_slice()),
+    ];
+    let parts = &parts[..count];
+    let header_size = 16 + 16 * parts.len();
+    let size = header_size + parts.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+    let mut fspx = Vec::with_capacity(size);
+    fspx.extend_from_slice(b"FSPX");
+    for word in [1, parts.len() as u32, size as u32] {
+        fspx.extend(word.to_le_bytes());
+    }
+    let mut offset = header_size as u32;
+    for &(kind, bytes) in parts {
+        let len = bytes.len() as u32;
+        for word in [kind, offset, len, 0] {
+            fspx.extend(word.to_le_bytes());
+        }
+        offset += len;
+    }
+    for &(_, bytes) in parts {
+        fspx.extend_from_slice(bytes);
+    }
+    Ok(container::build(&[(b"ACCC", &fspx)]))
+}
+
+#[cfg(test)]
+mod fspx_container_tests {
+    use super::{Container, FourCC, fspx_compute_container};
+    use crate::native::{HwStage, RootParam, RootType, StageIo, fspx_program};
+
+    #[test]
+    fn split_compute_pipeline_round_trips_through_the_native_parser() {
+        let mut packet = [0u8; 28];
+        for (i, size) in [8u16, 8, 1].into_iter().enumerate() {
+            let at = 12 + 2 * i;
+            packet[at..at + 2].copy_from_slice(&size.to_le_bytes());
+        }
+        packet[18] = 16; // Wave32.
+        let hash = [19u8; 20];
+        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm.
+        let mut meta = [0u8; 56];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[4..8].copy_from_slice(&36u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&1u32.to_le_bytes());
+        meta[24] = 0x43;
+        let bytes = fspx_compute_container(&packet, &hash, &code, &meta, None).unwrap();
+        let container = Container::parse(&bytes).unwrap();
+        let program = fspx_program(container.part(FourCC::ACCC).unwrap().data).unwrap();
+        assert_eq!(program.stage, HwStage::Cs);
+        assert!(!program.wave64);
+        assert_eq!(program.code, code);
+        assert!(matches!(program.io, StageIo::Cs(io) if io.threads == [8, 8, 1]));
+        assert!(fspx_compute_container(&packet, &hash, &code[..3], &meta, None).is_err());
+        assert!(fspx_compute_container(&packet, &hash, &code, &meta[..24], None).is_err());
+        packet[12] = 0;
+        assert!(fspx_compute_container(&packet, &hash, &code, &meta, None).is_err());
+    }
+
+    #[test]
+    fn split_compute_checks_inline_constants_against_metadata_and_user_sgprs() {
+        let mut packet = [0u8; 28];
+        packet[12] = 1;
+        packet[14] = 1;
+        packet[16] = 1;
+        packet[24] = 14; // Seven user SGPRs.
+        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm.
+        let mut meta = [0u8; 88];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[4] = 68;
+        meta[8] = 1;
+        meta[24] = 0x41;
+        meta[28] = 2; // CBV.
+        meta[36..40].copy_from_slice(&502u32.to_le_bytes());
+        meta[44] = 4; // Descriptor width, independent of the user SGPR width.
+        meta[45] = 5;
+        meta[46] = 1;
+        meta[56] = 0x43;
+        let root = RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 502,
+            user_data: 5,
+            slot: 1,
+        };
+        let parse = |root| {
+            let bytes = fspx_compute_container(&packet, &[0; 20], &code, &meta, root)?;
+            let container = Container::parse(&bytes)?;
+            fspx_program(container.part(FourCC::ACCC).unwrap().data)
+        };
+        assert!(parse(None).is_err());
+        assert!(parse(Some(RootParam { slot: 0, ..root })).is_err());
+        assert!(parse(Some(RootParam { sgprs: 3, ..root })).is_err());
+        let got = parse(Some(root)).unwrap();
+        assert_eq!(got.layout, [root]);
+        assert!(got.used.is_empty());
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c

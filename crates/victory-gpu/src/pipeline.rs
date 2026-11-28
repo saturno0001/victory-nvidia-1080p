@@ -569,12 +569,17 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] require_host: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    #[cfg(windows)]
+    if require_host && !make::now(&host) {
+        return crate::object::E_NOTIMPL;
+    }
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -618,6 +623,8 @@ pub(crate) extern "system" fn create_graphics(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )
@@ -638,9 +645,22 @@ pub(crate) extern "system" fn create_compute(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn create_split_compute(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    let compute = shader("compute", container);
+    let hash = compute.hash.clone();
+    let result = hand_out(vec![compute], None, true, iid, out);
+    if result >= 0 {
+        tracing::info!(%hash, "split FSPX host pipeline created");
+    }
+    result
 }
 
 /// Device method 0x1f0: the plain compute description plus console
@@ -740,6 +760,8 @@ pub(crate) extern "system" fn create_stream(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )

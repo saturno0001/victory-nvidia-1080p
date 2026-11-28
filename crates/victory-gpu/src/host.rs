@@ -126,7 +126,10 @@ pub(crate) fn moment() -> u64 {
 /// for seconds, and at many frames per second not for many frames. (A title
 /// that never waits for frames has no frame count: nothing is then idle.)
 pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
-    let now = self::moment();
+    long_ago_at(self::moment(), moment, ms, frames)
+}
+
+pub(crate) fn long_ago_at(now: u64, moment: u64, ms: u64, frames: u64) -> bool {
     let tenths = (now & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff);
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
@@ -436,12 +439,12 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+fn sweep() -> Option<SpareRelease> {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return None;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
@@ -451,19 +454,34 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        return;
+        return None;
     }
     #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let mut stage = crate::timeline::span("sweep: diagnostic checks");
+    #[cfg(feature = "diagnostics")]
     crate::book::check();
+    stage.next("sweep: residency accounting");
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
-    }
+    stage.next("sweep: spare chunks");
+    let spare = if crate::residency::pressured() { trim_spare_chunks() } else { None };
+    stage.next("sweep: memory pools");
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    stage.next("sweep: pipeline library");
     crate::pipeline::trim_library();
+    stage.next("sweep: buffer copies");
     crate::shadow::let_go_idle();
+    stage.next("sweep: staging textures");
     crate::texture::let_go_idle();
+    stage.next("sweep: resources");
     crate::resource::let_go_idle();
+    #[cfg(feature = "diagnostics")]
+    tracing::info!(
+        us = began.elapsed().as_micros() as u64,
+        spare_deferred_bytes = spare.as_ref().map_or(0, |r| r.removed.bytes),
+        "submission sweep complete"
+    );
+    spare
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2048,6 +2066,31 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Removes the oldest chunks until the pool fits the requested limit.
+    fn trim_to(&mut self, limit: u64) -> Self {
+        if self.bytes <= limit {
+            return Self::new();
+        }
+        if limit == 0 {
+            return std::mem::replace(self, Self::new());
+        }
+
+        let mut remaining_bytes = self.bytes;
+        let mut count = 0;
+        for &(_, size) in &self.kept {
+            remaining_bytes -= size;
+            count += 1;
+            if remaining_bytes <= limit {
+                break;
+            }
+        }
+        let removed_bytes = std::mem::replace(&mut self.bytes, remaining_bytes) - remaining_bytes;
+        Self {
+            kept: self.kept.drain(..count).collect(),
+            bytes: removed_bytes,
+        }
+    }
 }
 
 /// Scratch chunks no list holds.
@@ -2111,23 +2154,112 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
+/// Chunks removed from the reusable pool. Live bytes count until release.
+struct SpareRelease {
+    removed: Spare<Chunk>,
+    #[cfg(feature = "diagnostics")]
+    after_submit: bool,
+}
+
+impl SpareRelease {
+    fn after_submit(pending: &mut Option<Self>) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(release) = pending.as_mut() {
+            release.after_submit = true;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        drop(pending.take());
+    }
+}
+
+impl Drop for SpareRelease {
+    fn drop(&mut self) {
+        let _span = crate::timeline::span("release: spare scratch chunks");
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let count = self.removed.kept.len() as u64;
+        self.removed.kept.clear();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(self.removed.bytes, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(
+            chunks = count,
+            bytes = self.removed.bytes,
+            after_submit = self.after_submit,
+            us = began.elapsed().as_micros() as u64,
+            "released idle scratch chunks"
+        );
+    }
+}
+
+fn pressure_scratch_limit(configured: u64, headroom: Option<u64>, critical: bool) -> u64 {
+    const MIN_HEADROOM: u64 = 256 << 20;
+    if critical {
+        return 0;
+    }
+    configured
+        .min(SPARE_MOST)
+        .min(headroom.unwrap_or(0).saturating_sub(MIN_HEADROOM))
+}
+
+/// Trims idle scratch chunks under pressure, optionally retaining some for reuse.
+/// Only the COM release can be postponed. A removed chunk cannot be reused.
+fn trim_spare_chunks() -> Option<SpareRelease> {
+    static KEEP: OnceLock<u64> = OnceLock::new();
+    let configured = *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_PRESSURE_KEEP_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map_or(0, |mib| mib.min(SPARE_MOST >> 20) << 20)
+    });
+    #[cfg(feature = "diagnostics")]
+    let configured = if crate::ab::pick("VICTORY_SCRATCH_PRESSURE_KEEP_MB") == Some(false) {
+        0
+    } else {
+        configured
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    let headroom = crate::residency::headroom();
+    let critical = configured != 0 && crate::residency::critical_commit();
+    let limit = pressure_scratch_limit(configured, headroom, critical);
+    #[cfg(feature = "diagnostics")]
+    let retained_bytes;
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = spare.trim_to(limit);
+        #[cfg(feature = "diagnostics")]
+        {
+            retained_bytes = spare.bytes;
+        }
+        removed
+    };
+    #[cfg(feature = "diagnostics")]
+    tracing::info!(
+        limit_bytes = limit,
+        retained_bytes,
+        released_bytes = freed.bytes,
+        headroom_bytes = headroom.unwrap_or(0),
+        critical,
+        "idle scratch pool trimmed"
+    );
+    if freed.kept.is_empty() {
+        return None;
+    }
+    ALIVE[3].fetch_sub(freed.kept.len() as u64, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(freed.bytes, Ordering::Relaxed);
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    let defer = *DEFER.get_or_init(|| crate::switch::on("VICTORY_RELEASE_SPARE_AFTER_SUBMIT"))
+        && freed.bytes <= SPARE_MOST
+        && !crate::residency::critical_commit();
+    let release = SpareRelease {
+        removed: freed,
+        #[cfg(feature = "diagnostics")]
+        after_submit: false,
+    };
+    if defer {
+        Some(release)
+    } else {
+        drop(release);
+        None
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2735,16 +2867,32 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<_> = flags.into_iter().filter_map(|(copy, piece, wanted)| {
+        wanted.then_some((copy, piece))
+    }).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
 }
 
+/// Relative piece indices in the range, in the same order as a dense walk.
+fn fetched_in_range(
+    fetched: &[(usize, u32)],
+    copy: usize,
+    first: u32,
+    count: u32,
+) -> impl Iterator<Item = u32> + '_ {
+    let at = fetched.partition_point(|key| *key < (copy, first));
+    fetched[at..]
+        .iter()
+        .take_while(move |&&(owner, piece)| owner == copy && piece - first < count)
+        .map(move |&(_, piece)| piece - first)
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{fetched_in_range, flagged_pieces, landable};
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2774,12 +2922,33 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn sparse_fetch_walk_matches_a_dense_search_in_overlapping_ranges() {
+        let flags = [
+            (1, 0, false),
+            (1, 2, true),
+            (1, 2, false),
+            (1, 65, true),
+            (1, 2783, true),
+            (2, 2, false),
+            (2, 65, true),
+            (3, u32::MAX, true),
+        ];
+        let pieces = flagged_pieces(flags);
+        for (copy, first, count) in [(1, 0, 2784), (1, 2, 64), (2, 0, 200), (2, 0, 0), (3, u32::MAX - 1, 2), (4, 0, 1)] {
+            let dense: Vec<_> = (0..count)
+                .filter(|index| pieces.binary_search(&(copy, first + index)).is_ok())
+                .collect();
+            assert_eq!(fetched_in_range(&pieces, copy, first, count).collect::<Vec<_>>(), dense);
+        }
     }
 }
 
@@ -4887,6 +5056,12 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        static SPARSE: OnceLock<bool> = OnceLock::new();
+        let sparse = || *SPARSE.get_or_init(|| crate::switch::on("VICTORY_RELAY_SPARSE_FETCH"));
+        #[cfg(feature = "diagnostics")]
+        let sparse = crate::ab::pick("VICTORY_RELAY_SPARSE_FETCH").unwrap_or_else(sparse);
+        #[cfg(not(feature = "diagnostics"))]
+        let sparse = sparse();
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4907,28 +5082,31 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
                     .flat_map(|r| {
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        let id = r.shadow.id();
                         (0..r.span.pieces).map(move |p| {
                             let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
+                            let piece = r.span.first + p;
+                            let wanted = suspects.map_or(flagged, |s| s.wanted((id, piece), flagged));
+                            (copy, piece, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = if sparse {
+                    flagged_pieces(flags)
+                } else {
+                    flagged_pieces(flags.collect::<Vec<_>>())
+                };
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    let push = |p| {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -4936,7 +5114,7 @@ impl Host {
                                 land::count(land::stat::HAD, 1);
                                 land::count(land::stat::HAD_BYTES, (hi - lo) as u64);
                                 if land::skip_on() {
-                                    continue;
+                                    return;
                                 }
                             }
                             if upcheck::on() {
@@ -4946,6 +5124,13 @@ impl Host {
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
+                    };
+                    if sparse {
+                        fetched_in_range(&fetched, copy, r.span.first, r.span.pieces).for_each(push);
+                    } else {
+                        (0..r.span.pieces)
+                            .filter(|p| fetched.binary_search(&(copy, r.span.first + p)).is_ok())
+                            .for_each(push);
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
@@ -5877,12 +6062,13 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        let mut spare_release = if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            let spare = sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+            spare
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
@@ -5890,9 +6076,12 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            let spare = sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
+            spare
+        } else {
+            None
+        };
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6063,6 +6252,7 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            SpareRelease::after_submit(&mut spare_release);
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -6113,6 +6303,7 @@ impl Host {
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+                SpareRelease::after_submit(&mut spare_release);
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -8827,8 +9018,8 @@ impl Batch {
         }
         let ahead = spans.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            let ranges = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2));
+            crate::watch::ask_ahead(ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
@@ -8974,13 +9165,12 @@ impl Batch {
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
+            let ranges = self
                 .refreshes
                 .iter()
                 .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+                .map(|r| (r.1, r.2));
+            crate::watch::ask_ahead(ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -10929,7 +11119,42 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{SPARE_MOST, Spare, pressure_scratch_limit};
+
+    #[test]
+    fn trim_preserves_the_newest_chunks_and_keeps_exact_accounting() {
+        let mut spare = Spare::new();
+        for (chunk, bytes) in [(1, 4), (2, 3), (3, 4), (4, 2)] {
+            assert!(spare.give(chunk, bytes, 16).is_none());
+        }
+
+        assert!(spare.trim_to(13).kept.is_empty());
+        let removed = spare.trim_to(7);
+        assert_eq!(removed.kept, [(1, 4), (2, 3)]);
+        assert_eq!(removed.bytes, 7);
+        assert_eq!(spare.bytes, 6);
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.give(5, 2, 16), None);
+        assert_eq!(spare.take(2), Some(5));
+
+        let removed = spare.trim_to(0);
+        assert_eq!(removed.kept, [(4, 2)]);
+        assert_eq!(removed.bytes, 2);
+        assert_eq!(spare.bytes, 0);
+        assert!(spare.kept.is_empty());
+    }
+
+    #[test]
+    fn pressure_retention_follows_headroom_and_drains_on_critical_commit() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(pressure_scratch_limit(64 * MIB, Some(600 * MIB), false), 64 * MIB);
+        assert_eq!(pressure_scratch_limit(64 * MIB, Some(288 * MIB), false), 32 * MIB);
+        assert_eq!(pressure_scratch_limit(64 * MIB, Some(256 * MIB), false), 0);
+        assert_eq!(pressure_scratch_limit(64 * MIB, Some(600 * MIB), true), 0);
+        assert_eq!(pressure_scratch_limit(64 * MIB, None, false), 0);
+        assert_eq!(pressure_scratch_limit(0, Some(600 * MIB), false), 0);
+        assert_eq!(pressure_scratch_limit(512 * MIB, Some(600 * MIB), false), SPARE_MOST);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
@@ -11683,6 +11908,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn texture_idle_age_needs_both_elapsed_frames_and_time() {
+        use super::long_ago_at;
+
+        let at = |frame: u64, tenths: u64| (frame << 32) | tenths;
+        assert!(long_ago_at(at(24, 55), at(20, 40), 1500, 4));
+        assert!(!long_ago_at(at(23, 55), at(20, 40), 1500, 4));
+        assert!(!long_ago_at(at(24, 54), at(20, 40), 1500, 4));
+        assert!(!long_ago_at(at(19, 55), at(20, 40), 1500, 4));
+        assert!(!long_ago_at(at(24, 39), at(20, 40), 1500, 4));
     }
 
     #[test]

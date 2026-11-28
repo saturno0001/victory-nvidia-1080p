@@ -4223,9 +4223,20 @@ impl State {
             let Some(&table) = self.user.get(data.index as usize) else { continue };
             let index = table.wrapping_add(entry.table_offset_dwords * 4) / 32;
             let placement = heap.buffer_placement(index);
+            let title_view = if placement.is_some() {
+                match self.roots_ref(true).get(usize::from(entry.slot)) {
+                    Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(entry.table_offset_dwords) * 4)
+                        .as_ref().and_then(crate::descriptor::host::buffer_range),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let title_buffer = title_view.and_then(|(address, bytes)| crate::shadow::in_buffer(address, bytes));
             tracing::info!(hash = %stage.shader.hash, frame = crate::frame::current(),
                 table = entry.slot, offset = entry.table_offset_dwords, index, kind = ?entry.kind,
                 placement = placement.as_deref().unwrap_or("untracked"),
+                ?title_view, ?title_buffer,
                 "measured dispatch binding");
         }
     }

@@ -1287,9 +1287,10 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 /// copy is the card's.
 #[cfg(windows)]
 struct Hosted {
-    /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
+    /// The host copy (and twin) once made.
     made: std::sync::Mutex<Option<Made>>,
+    /// Whether `made` contains a copy. Updated under the same lock.
+    has_copy: std::sync::atomic::AtomicBool,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1443,6 +1444,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.has_copy.store(false, Relaxed);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1758,6 +1760,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.has_copy.store(true, Relaxed);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2254,6 +2257,12 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fast = || *FAST.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_SWEEP_FAST"));
+    #[cfg(feature = "diagnostics")]
+    let fast = crate::ab::pick("VICTORY_TEXTURE_SWEEP_FAST").unwrap_or_else(fast);
+    #[cfg(not(feature = "diagnostics"))]
+    let fast = fast();
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2281,6 +2290,13 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let snapshot = fast.then(crate::host::moment);
+    let aged = |used| match snapshot {
+        Some(now) => crate::host::long_ago_at(now, used, idle_ms, IDLE_FRAMES),
+        None => crate::host::long_ago(used, idle_ms, IDLE_FRAMES),
+    };
+    #[cfg(feature = "diagnostics")]
+    let select_started = std::time::Instant::now();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -2288,8 +2304,11 @@ pub(crate) fn let_go_idle() {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
+            if fast && !r.host.has_copy.load(Relaxed) {
+                continue;
+            }
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && aged(used) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2312,6 +2331,8 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let mut empty_locks = 0;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2323,13 +2344,20 @@ pub(crate) fn let_go_idle() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
+        if fast && !r.host.has_copy.load(Relaxed) {
+            continue;
+        }
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !aged(used) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            if made.is_none() {
+                empty_locks += 1;
+            }
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2340,6 +2368,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.has_copy.store(false, Relaxed);
                 made.take()
             } else {
                 None
@@ -2360,6 +2389,23 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if crate::switch::on("VICTORY_TRACE_TEXTURE_SWEEP") {
+        tracing::info!(
+            fast,
+            tracked = all.len(),
+            candidates = by_age.len(),
+            looked,
+            empty_locks,
+            went,
+            bytes,
+            idle_ms,
+            most,
+            select_us = (began - select_started).as_micros() as u64,
+            sweep_us = began.elapsed().as_micros() as u64,
+            "texture idle sweep"
+        );
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2925,6 +2971,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            has_copy: std::sync::atomic::AtomicBool::new(false),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

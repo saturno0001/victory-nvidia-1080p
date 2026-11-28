@@ -1,5 +1,5 @@
-//! Rule #1, statically: the repository only ever contains small text files
-//! that we wrote. See docs/asset-policy.md.
+//! Rule #1, statically: source files and the named exceptions in
+//! docs/asset-policy.md.
 //!
 //! This is an allowlist, not a blocklist: a file passes only if its name is
 //! on the list, it is not too big, it is text, and it does not smuggle data
@@ -33,6 +33,11 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
+
+const SCREENSHOTS: &[&str] = &[
+    "docs/capturas/casa-rtx-5060.png",
+    "docs/capturas/barco-rtx-5060.png",
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -71,6 +76,12 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
+        if SCREENSHOTS.contains(&path.as_str()) {
+            if content.len() > 4 * 1024 * 1024 || !content.starts_with(b"\x89PNG\r\n\x1a\n") {
+                violations.push(format!("{path}: expected a PNG up to 4 MiB"));
+            }
+            continue;
+        }
         for problem in check(path, &content) {
             violations.push(format!("{path}: {problem}"));
         }

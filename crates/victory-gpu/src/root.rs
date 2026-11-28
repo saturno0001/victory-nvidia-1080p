@@ -174,6 +174,30 @@ struct RootSignature {
     object: Object,
     /// The serialized form, kept for translating pipelines later.
     blob: Vec<u8>,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    digest: [u8; 32],
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn capture_directory() -> Option<&'static std::path::Path> {
+    static DIRECTORY: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| std::env::var_os("VICTORY_ROOT_SIGNATURE_CAPTURE").map(Into::into))
+        .as_deref()
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn fingerprint(address: usize) -> Option<blake3::Hash> {
+    let mut table = [0; std::mem::size_of::<usize>()];
+    if !crate::host::read_into(address as *const u8, &mut table)
+        || usize::from_ne_bytes(table) != FUNCTIONS.0.as_ptr() as usize
+    {
+        return None;
+    }
+    let field = address.checked_add(std::mem::offset_of!(RootSignature, digest))?;
+    let mut digest = [0; 32];
+    crate::host::read_into(field as *const u8, &mut digest)
+        .then_some(blake3::Hash::from_bytes(digest))
 }
 
 /// Device method.
@@ -193,8 +217,20 @@ pub(crate) extern "system" fn create(
     tracing::debug!(size, "root signature");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        digest: *blake3::hash(&blob).as_bytes(),
         blob,
     });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(directory) = capture_directory() {
+        let signature = std::ptr::from_ref(root.as_ref()) as usize;
+        let digest = blake3::Hash::from_bytes(root.digest);
+        let path = directory.join(format!("{digest}.rsig"));
+        match std::fs::write(&path, &root.blob) {
+            Ok(()) => tracing::info!(signature, %digest, "captured root signature"),
+            Err(error) => tracing::warn!(%error, ?path, "root signature capture failed"),
+        }
+    }
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 

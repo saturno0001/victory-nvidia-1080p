@@ -738,11 +738,6 @@ fn log_memory() {
     let card = crate::host::host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
-    // Everything the system says of the two memory groups, beside the
-    // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
-        h.log_video_memory("with the memory line");
-    }
     // What else holds memory: the map, on a thread of its own, with every
     // sixth line; and what the shader table and the pipeline library keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -1413,7 +1408,28 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    // The DXGI budget line belongs to the host's log, independent of the
+    // more expensive census in this module.
+    if tracing::enabled!(target: "victory_gpu::host", tracing::Level::INFO)
+        && let Some(host) = crate::host::host()
+    {
+        host.log_video_memory("with the memory line");
+    }
+    let report = crate::ab::pick("VICTORY_MEMORY_REPORT")
+        .unwrap_or_else(|| tracing::enabled!(tracing::Level::INFO));
+    let began = tracing::enabled!(target: "victory_gpu::memory_report", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    if report {
+        log_memory();
+    }
+    if let Some(began) = began {
+        tracing::debug!(
+            target: "victory_gpu::memory_report",
+            enabled = report,
+            elapsed_us = began.elapsed().as_micros() as u64,
+            "periodic memory census"
+        );
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

@@ -1,19 +1,35 @@
-# VIctory on NVIDIA
+# VIctory-NVIDIA 1080p
 
-## Perfil RTX 1080p
+**GTA VI v1.0.2.1 rodou no Windows 11 com uma RTX 5060 de 8 GB de VRAM, 16 GB de RAM e um Ryzen 7 7800X3D.** O perfil usa Series S, saída de 1920 × 1080 e DLSS Quality (entrada de 1280 × 720), com geração de quadros desligada.
 
-Esta cópia de 28 de novembro de 2026 inclui as mudanças locais do renderizador, do tradutor de shaders e das rotinas de diagnóstico. A base é a revisão `d12eb1b23da4cad2f551a3dd49e82a87e564122a` do VIctory-NVIDIA, com a licença GPL-3.0 e os créditos originais. [Revisão de origem](https://github.com/trustno1-coder/VIctory-NVIDIA/tree/d12eb1b23da4cad2f551a3dd49e82a87e564122a)
+| Cena no perfil local | FPS médio | Tempo de quadro p95 |
+| --- | ---: | ---: |
+| Casa, na cozinha | **21,55** | 55,89 ms |
+| Barco parado | **21,70** | 49,04 ms |
+| Barco em movimento, início da aceleração | **20,27** | 52,51 ms |
 
-No Windows, instale Rust e Visual Studio Build Tools com o conjunto de ferramentas para C++. A partir da raiz deste repositório, execute os comandos abaixo com o caminho do executável da sua própria cópia. O primeiro comando obtém as bibliotecas de DLSS da NVIDIA. O segundo compila o código quando necessário e abre o perfil Series S com saída 1920×1080, DLSS Quality e geração de quadros desligada.
+As médias vêm dos intervalos entre apresentações em jogo. Foram medidos 15 s na cozinha, 22 s com o barco parado e 7,5 s no início da aceleração. O contador nas capturas mostra o FPS naquele momento. A meta é chegar a 30 FPS estáveis mantendo o perfil de imagem. Os tempos variam conforme a cena e o carregamento de recursos.
+
+## Capturas na RTX 5060
+
+![GTA VI, cena da cozinha na RTX 5060 com DLSS Quality](docs/capturas/casa-rtx-5060.png)
+
+![GTA VI, barco diante da ponte na RTX 5060 com DLSS Quality](docs/capturas/barco-rtx-5060.png)
+
+## Rodar o perfil de 1080p
+
+Instale Rust e Visual Studio Build Tools com o conjunto de ferramentas para C++. Na raiz do repositório, obtenha as bibliotecas de DLSS da NVIDIA e execute o perfil com o caminho do executável da sua cópia.
 
 ```powershell
+git clone https://github.com/saturno0001/victory-nvidia-1080p.git
+Set-Location victory-nvidia-1080p
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File .\scripts\play-rtx-1080p.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-Na RTX 5060 de 8 GB, o teste local com essas opções de renderização registrou 23,1 FPS com o barco parado e 19,2 FPS na aproximação da ponte. O perfil tem limite de 30 FPS. Use F3 para acompanhar os números na sua sessão.
+F3 abre o painel de desempenho. A base deste projeto é o VIctory-NVIDIA, distribuído sob GPL-3.0, com alterações locais no renderizador, no tradutor de shaders e na gestão de memória. [Revisão de origem](https://github.com/trustno1-coder/VIctory-NVIDIA/tree/d12eb1b23da4cad2f551a3dd49e82a87e564122a)
 
-## Quick start: how to run it
+## Quick start for upstream VIctory-NVIDIA
 
 **The easy way: one file, nothing to build**
 
@@ -64,9 +80,8 @@ A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files **you** supply,
 tuned for **NVIDIA RTX** cards.
 
-> **This repository contains no game files, code or assets.** You need your
-> own legally obtained copy of the title. It is not affiliated with or endorsed
-> by the title's developer or publisher, nor by NVIDIA. See
+> Bring your own copy of the title. The source, build instructions and
+> gameplay screenshots are provided here. See
 > [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Built from many projects, and from running every one of them

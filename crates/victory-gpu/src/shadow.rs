@@ -383,8 +383,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64, logical: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size, logical);
+fn card_for(size: u64, address: u64, logical: u64) -> Option<ID3D12Resource> {
+    let there = card_room_for(size, address, logical);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -412,29 +412,51 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
-/// Allow one exact logical buffer size below the normal card threshold.
-/// The rounded allocation still counts against the same card budgets.
-fn small_card_bytes() -> Option<u64> {
-    static SIZE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_CARD_SMALL_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&bytes| (1..=256 << 10).contains(&bytes))
+/// Exact logical buffer sizes below the usual threshold, comma-separated.
+/// An optional `@0xaddress` limits a size to one title allocation.
+/// Each rounded allocation still counts against the same card budgets.
+struct SmallCardBuffer {
+    bytes: u64,
+    address: Option<u64>,
+}
+
+fn small_card_buffers() -> &'static [SmallCardBuffer] {
+    static RULES: std::sync::OnceLock<Vec<SmallCardBuffer>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let Ok(value) = std::env::var("VICTORY_CARD_SMALL_BYTES") else { return Vec::new() };
+        value.split(',')
+            .filter_map(|entry| {
+                let (bytes, address) = match entry.split_once('@') {
+                    Some((bytes, address)) => {
+                        let address = address.trim();
+                        let hex = address.strip_prefix("0x").or_else(|| address.strip_prefix("0X"))?;
+                        let address = u64::from_str_radix(hex, 16).ok().filter(|&address| address != 0)?;
+                        (bytes, Some(address))
+                    }
+                    None => (entry, None),
+                };
+                let bytes = bytes.trim().parse::<u64>().ok()?;
+                (1..=256 << 10).contains(&bytes).then_some(SmallCardBuffer { bytes, address })
+            })
+            .collect()
     })
 }
 
-fn card_buffer_size_allowed(size: u64, least: u64, logical: u64, exact: Option<u64>) -> bool {
-    size >= least || exact == Some(logical)
+fn selected_small_buffer(address: u64, logical: u64, rules: &[SmallCardBuffer]) -> bool {
+    rules.iter().any(|rule| rule.bytes == logical && rule.address.is_none_or(|at| at == address))
+}
+
+fn card_buffer_size_allowed(size: u64, least: u64, address: u64, logical: u64, exact: &[SmallCardBuffer]) -> bool {
+    size >= least || selected_small_buffer(address, logical, exact)
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64, logical: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, address: u64, logical: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if !card_buffer_size_allowed(size, least, logical, small_card_bytes()) || size >= 1 << 30 {
+    if !card_buffer_size_allowed(size, least, address, logical, small_card_buffers()) || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -5235,7 +5257,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let keep_on_card = cards()
-            && (card_buffer_size_allowed(size, card_limits().0, len, small_card_bytes()) || card_all());
+            && (card_buffer_size_allowed(size, card_limits().0, key.0, len, small_card_buffers()) || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5273,13 +5295,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size, len) {
+        let (buffer, card) = match card_for(size, key.0, len) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
-                    selected_small = small_card_bytes() == Some(len) && size < card_limits().0,
+                    selected_small = size < card_limits().0 && selected_small_buffer(key.0, len, small_card_buffers()),
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
@@ -5791,13 +5813,25 @@ mod window_tests {
     }
 
     #[test]
-    fn an_exact_logical_size_can_admit_a_small_card_buffer() {
+    fn exact_logical_sizes_can_admit_small_card_buffers() {
+        use super::{SmallCardBuffer, card_buffer_size_allowed};
         let page = 64 << 10;
         let min = 256 << 10;
-        assert!(!super::card_buffer_size_allowed(page, min, 88, None));
-        assert!(super::card_buffer_size_allowed(page, min, 88, Some(88)));
-        assert!(!super::card_buffer_size_allowed(page, min, 92, Some(88)));
-        assert!(super::card_buffer_size_allowed(min, min, min, Some(88)));
+        let address = 0x1_0000;
+        assert!(!card_buffer_size_allowed(page, min, address, 52, &[]));
+        let exact = &[
+            SmallCardBuffer { bytes: 52, address: None },
+            SmallCardBuffer { bytes: 3_072, address: None },
+            SmallCardBuffer { bytes: 163_840, address: None },
+            SmallCardBuffer { bytes: 32_772, address: Some(address) },
+        ];
+        assert!(card_buffer_size_allowed(page, min, address, 52, exact));
+        assert!(card_buffer_size_allowed(page, min, address, 3_072, exact));
+        assert!(card_buffer_size_allowed(192 << 10, min, address, 163_840, exact));
+        assert!(!card_buffer_size_allowed(page, min, address, 53, exact));
+        assert!(card_buffer_size_allowed(min, min, address, min, exact));
+        assert!(card_buffer_size_allowed(page, min, address, 32_772, exact));
+        assert!(!card_buffer_size_allowed(page, min, 0x2_0000, 32_772, exact));
     }
 
     #[test]

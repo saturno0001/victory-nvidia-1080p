@@ -125,6 +125,8 @@ const FSPX_HEADER: usize = 0x10;
 const FSPX_PACKET: u32 = 0;
 const FSPX_CODE: u32 = 6;
 const FSPX_METADATA: u32 = 7;
+// VIctory's optional inline-constant layout in containers it assembles from split descriptors.
+pub(crate) const FSPX_INLINE_CONSTANTS: u32 = u32::from_le_bytes(*b"RCON");
 const PACKET_THREADS: usize = 0x0c;
 const PACKET_FLAGS: usize = 0x12;
 const PACKET_WAVE32: u16 = 1 << 4;
@@ -501,6 +503,12 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    let io = ComputeIo {
+        rsrc2: u32_at(packet, PACKET_RSRC2)?,
+        threads: [threads(0)?, threads(1)?, threads(2)?],
+    };
+    let mut inline = entry(FSPX_INLINE_CONSTANTS).ok();
+    let mut constants = None;
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
     for e in meta
@@ -532,6 +540,34 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             user_data: e[21],
             slot: e[22],
         };
+        if root == RootType::Constants {
+            let Some(data) = inline.take() else {
+                return Err(Malformed("an FSPX resource of an unknown root type"));
+            };
+            let [slot, first, count, 0, register @ ..] = data else {
+                return Err(Malformed("invalid inline FSPX constant layout"));
+            };
+            if data.len() != 8
+                || *slot != u.slot
+                || *first != u.user_data
+                || u32_at(register, 0)? != u.lower_bound
+                || u.kind != ResourceType::Cbv
+                || u.table_offset_dwords != 0
+                || *count == 0
+                || u16::from(*first) + u16::from(*count) > u16::from(io.user_sgprs())
+            {
+                return Err(Malformed("inline FSPX constants disagree with shader metadata"));
+            }
+            constants = Some(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: u32::from(*count),
+                base_register: u.lower_bound,
+                user_data: *first,
+                slot: *slot,
+            });
+            continue;
+        }
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
@@ -551,16 +587,26 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
+    if inline.is_some() {
+        return Err(Malformed("inline FSPX constants lack a metadata record"));
+    }
+    if let Some(root) = constants {
+        let first = u32::from(root.user_data);
+        if layout.iter().any(|p| {
+            let other = u32::from(p.user_data);
+            p.slot == root.slot || (other < first + root.sgprs && first < other + p.sgprs)
+        }) {
+            return Err(Malformed("inline FSPX constants overlap another root parameter"));
+        }
+        layout.push(root);
+    }
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
+        io: StageIo::Cs(io),
         code: code.to_vec(),
     })
 }
