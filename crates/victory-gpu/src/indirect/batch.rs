@@ -20,7 +20,6 @@ use crate::host::transition;
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
 /// The bytes of its table in upload memory: the count, then the jobs.
-/// Packed mesh constants grow from the end toward the last job.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
@@ -29,8 +28,6 @@ pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
-const MESH: u32 = 10;
-const MESH_CONSTANT_BYTES: u32 = 5 * 4;
 
 pub(crate) const SOURCE: &str = r#"
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
@@ -40,8 +37,7 @@ ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; the
-// offset of five mesh constants in jobs, or zero for unmodified signatures.
+// record's offset in the source; its place in the scratch buffer; nothing.
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -59,16 +55,8 @@ uint load(uint source, uint at) {
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
-#if BATCH_FAST
-    uint first = group.x * 64;
-    // The table is filled before submission. Every lane in an empty
-    // group can return before the group-shared work and barriers.
-    if (first >= count) return;
-#else
-    uint first = id.x - gi;
-#endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -125,38 +113,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+    uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
-        uint refused = 0;
-        uint biggest = 0;
-#if BATCH_FAST
-        // Prepare the decisions together with the reservation. A failed
-        // reservation recomputes them before other lanes read the fits.
-        [allow_uav_condition]
-        while (true) {
-            uint next = before;
-            refused = 0;
-            biggest = 0;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                uint fit = 1;
-                if (c > 0) {
-                    fit = (next < BUDGET && BUDGET - next >= c) ? 1u : 0u;
-                    next = (fit != 0) ? (next + c) : (REST ? BUDGET : next);
-                    refused += 1 - fit;
-                    biggest = max(biggest, c);
-                }
-                fits[j] = fit;
-            }
-            if (before >= BUDGET || next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-#else
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
@@ -173,6 +134,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
             before = prev;
         }
         uint at = before;
+        uint refused = 0;
+        uint biggest = 0;
         for (uint k = 0; k < n; k++) {
             uint c = costs[k];
             uint fit = 1;
@@ -184,7 +147,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
             }
             fits[k] = fit;
         }
-#endif
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
         uint told;
@@ -211,14 +173,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
             record[2] = 0;
         }
     }
-    uint dst = job.z;
-    if (job.w != 0) {
-        dst_args.Store4(dst, jobs.Load4(job.w));
-        dst_args.Store(dst + 16, jobs.Load(job.w + 16));
-        dst += 20;
-    }
     for (uint s = 0; s < words; s++) {
-        dst_args.Store(dst + s * 4, record[s]);
+        dst_args.Store(job.z + s * 4, record[s]);
     }
 }
 "#;
@@ -246,23 +202,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The start of the constants written from the end of the table.
-    payload_start: u32,
     /// The job of a record (source, offset, kind).
     known: std::collections::HashMap<(u32, u32, u32), u32>,
-}
-
-/// The upload slot for a packed mesh record's five root constants.
-pub(crate) struct MeshPayload(*mut [u32; 5]);
-
-impl MeshPayload {
-    /// # Safety
-    /// The table's upload memory must still be live and the list must
-    /// not have been submitted.
-    pub(crate) unsafe fn write(self, words: [u32; 5]) {
-        // SAFETY: the caller keeps the reserved mapped slot live.
-        unsafe { self.0.write_volatile(words) };
-    }
 }
 
 impl Table {
@@ -275,7 +216,7 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, payload_start: TABLE as u32, ..Table::default() }
+        Table { at: at as usize, base, sources, ..Table::default() }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -283,11 +224,12 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
-        let (source, offset) = self.input(id, offset, kind)?;
+        let source = self.sources.iter().position(|&s| s == id)? as u32;
+        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+        offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
-        let base = self.base;
-        let place = |i: u32| u64::from(base + i * SLOT);
+        let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
             && self.times[i as usize] < TIMES
         {
@@ -296,51 +238,22 @@ impl Table {
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
             return Some(place(i));
         }
-        let i = self.append(source, offset, kind, 0)?;
-        self.known.insert(key, i);
-        Some(place(i))
-    }
-
-    /// Adds a record for the mesh signature that also sets root constants.
-    /// Calls using the same source can carry different constants and get
-    /// distinct scratch slots.
-    pub(crate) fn place_mesh(&mut self, id: u64, offset: u64) -> Option<(u64, MeshPayload)> {
-        let (source, offset) = self.input(id, offset, MESH)?;
-        let payload = self.payload_start.checked_sub(MESH_CONSTANT_BYTES)?;
-        let i = self.append(source, offset, MESH, payload)?;
-        self.payload_start = payload;
-        // SAFETY: append checked that the payload fits after the headers.
-        let slot = MeshPayload(unsafe { (self.at as *mut u8).add(payload as usize).cast() });
-        // The GPU can read this job even if the draw fails to prepare.
-        unsafe { slot.0.write_volatile([0; 5]) };
-        Some((u64::from(self.base + i * SLOT), slot))
-    }
-
-    fn input(&self, id: u64, offset: u64, kind: u32) -> Option<(u32, u32)> {
-        let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
-        offset.checked_add(words(kind)? * 4)?;
-        Some((source, offset))
-    }
-
-    fn append(&mut self, source: u32, offset: u32, kind: u32, payload: u32) -> Option<u32> {
         let i = self.times.len() as u32;
-        let end = if payload == 0 { self.payload_start } else { payload };
-        if 16 + 16 * (i + 1) > end {
+        if i == JOBS {
             return None;
         }
         self.times.push(1);
-        let table = self.at as *mut u32;
-        // SAFETY: there is room for the header before the reserved payloads.
+        self.known.insert(key, i);
+        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(payload);
+            to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
-        Some(i)
+        Some(place(i))
     }
 }
 

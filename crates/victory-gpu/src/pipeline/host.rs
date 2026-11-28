@@ -383,8 +383,6 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    #[cfg(feature = "diagnostics")]
-    pub(crate) clock: Option<crate::shader_clock::Pipeline>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -575,6 +573,7 @@ impl HostPipeline {
                     });
                 }
             }
+            super::samplers::know(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
@@ -638,19 +637,11 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            #[cfg(feature = "diagnostics")]
-            let clock = compute.and_then(|shader| {
-                crate::shader_clock::pipeline(&host.device, &shader.hash, &shader.translated()?.host.dxil, &params, |params| {
-                    root_signature(&host.device, params, &samplers, true).map(|(root, _)| root)
-                })
-            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 root,
-                #[cfg(feature = "diagnostics")]
-                clock,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -704,8 +695,6 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
-                #[cfg(feature = "diagnostics")]
-                clock: None,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -822,8 +811,6 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
-            #[cfg(feature = "diagnostics")]
-            clock: None,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),

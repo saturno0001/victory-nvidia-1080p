@@ -1,9 +1,55 @@
-//! Query heaps. Nothing runs on a GPU yet, so no query ever produces a
-//! result; the heap only remembers its description.
+//! Title query heaps and optional delivery of measured occlusion results.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod occlusion;
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use counts::{Event, log as log_counts, note};
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod counts {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) enum Event {
+        Begin,
+        End,
+        Resolve,
+        Result,
+    }
+
+    static COUNTS: [[AtomicU64; 4]; 4] =
+        [const { [const { AtomicU64::new(0) }; 4] }; 4];
+
+    pub(crate) fn note(kind: u32, event: Event, count: u64) {
+        if tracing::enabled!(target: "victory_gpu::query_counts", tracing::Level::DEBUG)
+            && let Some(group) = COUNTS.get(kind as usize)
+        {
+            group[event as usize].fetch_add(count, Relaxed);
+        }
+    }
+
+    pub(crate) fn log() {
+        if !tracing::enabled!(target: "victory_gpu::query_counts", tracing::Level::DEBUG) {
+            return;
+        }
+        // Each group reports BeginQuery, EndQuery, successful ResolveQueryData,
+        // and the number of resolved indices, in that order.
+        let [occlusion, binary, timestamps, pipeline_statistics] =
+            COUNTS.each_ref().map(|c| c.each_ref().map(|n| n.swap(0, Relaxed)));
+        tracing::debug!(
+            target: "victory_gpu::query_counts",
+            ?occlusion,
+            ?binary,
+            ?timestamps,
+            ?pipeline_statistics,
+            "title query counts"
+        );
+    }
+}
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -29,6 +75,17 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mailbox: Option<std::sync::Arc<occlusion::Mailbox>>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Drop for Heap {
+    fn drop(&mut self) {
+        if self.mailbox.is_some() {
+            occlusion::unregister(self as *const Self as usize);
+        }
+    }
 }
 
 /// Device method.
@@ -43,10 +100,17 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap");
-    let heap = Box::new(Heap {
+    #[allow(unused_mut)]
+    let mut heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        mailbox: None,
     });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if desc.kind == 0 && occlusion::forwarding() {
+        heap.mailbox = Some(occlusion::register(heap.as_ref() as *const Heap as usize, desc.count));
+    }
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 

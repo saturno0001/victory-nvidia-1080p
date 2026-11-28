@@ -129,9 +129,6 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
-    IndexedRootSrvs,
-    PackedMeshRuns,
-    PackedMeshSaved,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -360,6 +357,9 @@ fn big(at: *mut u8, size: usize, made: bool) {
     if size < BIG {
         return;
     }
+    if made && size >= 64 << 20 {
+        name_big(size);
+    }
     for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
         if made {
             if place.compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok() {
@@ -372,6 +372,26 @@ fn big(at: *mut u8, size: usize, made: bool) {
             return;
         }
     }
+}
+
+thread_local! {
+    /// Set while [`name_big`] logs: what it allocates is not named again.
+    static NAMING_BIG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Logs where a block of ours of 64 MB or more is made, for the first 24:
+/// the memory census lists their sizes alone (one of 401 MB in run leak3).
+fn name_big(size: usize) {
+    if NAMING_BIG.with(|n| n.replace(true)) {
+        return;
+    }
+    static NAMED: AtomicU64 = AtomicU64::new(0);
+    if NAMED.fetch_add(1, Relaxed) < 24 {
+        let trace = std::backtrace::Backtrace::force_capture();
+        tracing::info!(mb = size >> 20, "a block of ours of 64 MB or more made:
+{trace}");
+    }
+    NAMING_BIG.with(|n| n.set(false));
 }
 
 /// The sizes of our own big blocks alive, largest first, in MB.
@@ -572,6 +592,7 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
 fn log_memory_map() {
+    let _walk = crate::timeline::span("memory report: address space walk");
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
         VirtualQuery,
@@ -718,11 +739,18 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    tracing::debug!(
+        target: "victory_gpu::memory_report",
+        regions = regions.len(),
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "periodic address space walk"
+    );
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
+    let _census = crate::timeline::span("memory report: resource census");
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
@@ -898,7 +926,7 @@ fn log_memory() {
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
+         made by the host, {} preludes made for them ({} alive), private bytes grew {:.0} MB while \
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
@@ -910,6 +938,7 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        crate::host::PRELUDES_ALIVE.load(Relaxed),
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),
         mb(census[8]),
@@ -1136,6 +1165,8 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
+    crate::query::log_counts();
+    crate::query::occlusion::log();
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -1210,7 +1241,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames as f64)
+        crate::watch::lock_waits(frames)
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
@@ -1309,8 +1340,8 @@ pub(crate) fn log(frames: f64) {
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
-    // All of them together, and by their first word. The detail lines show
-    // the forty heaviest operations and explicitly measured dispatches. What the
+    // All of them together, and by their first word: the forty lines below
+    // are the heaviest only (100 of 226 ms waited in run 102), and what the
     // commands do not account for is the layer's own lists (the card
     // copies' passes, preludes) and the waits themselves.
     if !by.is_empty() {
@@ -1333,16 +1364,7 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (rank, (what, (n, us, longest))) in by.into_iter().enumerate() {
-        // An explicitly measured dispatch stays visible when it is quick.
-        if rank >= 40
-            && !matches!(
-                what.split(' ').next(),
-                Some("dispatch_gpu" | "after_dispatch" | "indirect_gpu" | "after_indirect" | "indirect_clamp" | "after_clamp")
-            )
-        {
-            continue;
-        }
+    for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
@@ -1359,15 +1381,6 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
-    let indexed = c[C::IndexedRootSrvs as usize];
-    if indexed > 0.0 {
-        tracing::info!("  indexed bounded root SRVs: {indexed:.1} per frame");
-    }
-    let packed = c[C::PackedMeshRuns as usize];
-    if packed > 0.0 {
-        let saved = c[C::PackedMeshSaved as usize];
-        tracing::info!("  packed mesh: {packed:.1} calls recorded, {saved:.1} calls saved per frame");
-    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1408,8 +1421,7 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    // The DXGI budget line belongs to the host's log, independent of the
-    // more expensive census in this module.
+    // Keep the host's DXGI budget line available without taking a census.
     if tracing::enabled!(target: "victory_gpu::host", tracing::Level::INFO)
         && let Some(host) = crate::host::host()
     {

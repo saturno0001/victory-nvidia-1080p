@@ -349,11 +349,13 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// returned pipeline. The default is `E_NOTIMPL` with a null output. The
-/// first calls log the description and pointed-to data to identify its format.
-/// A diagnostics build can opt in to creating validated split FSPX compute
-/// pipelines for 0x218 using selected raw code hashes or `*`. Inline
-/// constants require a matching shader and root-signature fingerprint.
+/// object `out` names and draws with it; on failure it goes without that
+/// pipeline, silently. What the descriptions hold is not known: the calls
+/// fail as they always did, with `out` null, and the first ones log the
+/// description's words and what its first word points at, so that the two
+/// methods can be written.
+/// shortcut: not implemented. Answering `S_OK` here without making the
+/// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -366,12 +368,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
-    }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if SLOT == 0x218
-        && let Some(result) = try_split_compute(desc, _iid, out)
-    {
-        return result;
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -392,36 +388,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
-        #[cfg(all(windows, feature = "diagnostics"))]
-        if calls <= 4
-            && crate::switch::on("VICTORY_PIPELINE_LAYOUT_PROBE")
-            && let Some(description) = description.as_deref()
-        {
-            let pair_end = if SLOT == 0x1c8 { 11 } else { 9 };
-            for (index, pair) in description[1..pair_end].chunks_exact(2).enumerate() {
-                let (address, length) = (pair[0], pair[1]);
-                if address == 0 || length == 0 || length > 16 << 20 {
-                    continue;
-                }
-                let mut buffer = [0u8; 24];
-                let used = (length as usize).min(buffer.len());
-                let prefix = &mut buffer[..used];
-                let mapped = crate::host::read_into(address as *const u8, prefix);
-                let prefix: &[u8] = if mapped { prefix } else { &[] };
-                tracing::info!(
-                    slot = format_args!("{:#x}", SLOT),
-                    calls,
-                    index,
-                    length,
-                    mapped,
-                    ?prefix,
-                    "pipeline layout probe"
-                );
-            }
-            if crate::switch::on("VICTORY_PIPELINE_LAYOUT_FULL") {
-                inspect_pipeline_fragments::<SLOT>(calls, &description[1..pair_end]);
-            }
-        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -431,165 +397,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn read_pipeline_fragments(words: &[u64]) -> Vec<Option<Vec<u8>>> {
-    const MAX_SAMPLE: u64 = 16 << 10;
-    words.chunks_exact(2)
-        .map(|pair| {
-            let (address, length) = (usize::try_from(pair[0]).ok()?, pair[1]);
-            if address == 0 || !(1..=MAX_SAMPLE).contains(&length) {
-                return None;
-            }
-            let mut data = vec![0u8; length as usize];
-            crate::host::read_into(address as *const u8, &mut data).then_some(data)
-        })
-        .collect()
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn split_constant_layouts() -> &'static std::collections::HashMap<
-    (blake3::Hash, blake3::Hash),
-    victory_shader::RootParam,
-> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    use victory_shader::{RootParam, RootType};
-    static LAYOUTS: OnceLock<HashMap<(blake3::Hash, blake3::Hash), RootParam>> = OnceLock::new();
-    LAYOUTS.get_or_init(|| {
-        let Some(path) = std::env::var_os("VICTORY_SPLIT_FSPX_CONSTANTS") else {
-            return HashMap::new();
-        };
-        let parsed = std::fs::read_to_string(&path).ok().and_then(|text| {
-            text.lines().map(|line| {
-                let mut columns = line.split('\t');
-                let shader = blake3::Hash::from_hex(columns.next()?).ok()?;
-                let signature = blake3::Hash::from_hex(columns.next()?).ok()?;
-                let slot = columns.next()?.parse().ok()?;
-                let user_data = columns.next()?.parse().ok()?;
-                let sgprs = columns.next()?.parse().ok()?;
-                let base_register = columns.next()?.parse().ok()?;
-                if columns.next().is_some() || !(1..=31).contains(&sgprs) {
-                    return None;
-                }
-                Some(((shader, signature), RootParam {
-                    root: RootType::Constants, table_offset_dwords: 0,
-                    sgprs, base_register, user_data, slot,
-                }))
-            }).collect()
-        });
-        parsed.unwrap_or_else(|| {
-            tracing::warn!(?path, "could not load verified split FSPX constant layouts");
-            HashMap::new()
-        })
-    })
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn try_split_compute(desc: *const u8, iid: *const Iid, out: *mut This) -> Option<HRESULT> {
-    use std::sync::OnceLock;
-    static FILTER: OnceLock<(bool, Vec<blake3::Hash>)> = OnceLock::new();
-    let (all, hashes) = FILTER.get_or_init(|| {
-        let text = std::env::var("VICTORY_SPLIT_FSPX_HASHES").unwrap_or_default();
-        let hashes = text.split(',')
-            .filter_map(|entry| blake3::Hash::from_hex(entry.trim()).ok())
-            .collect();
-        (text.trim() == "*", hashes)
-    });
-    let capture_root = root::capture_directory().is_some();
-    let layouts = split_constant_layouts();
-    if (!capture_root && !all && hashes.is_empty() && layouts.is_empty())
-        || desc.is_null() || out.is_null()
-    {
-        return None;
-    }
-    // Root signature followed by four address/size pairs in the title's descriptor.
-    let mut bytes = [0u8; 72];
-    if !crate::host::read_into(desc, &mut bytes) {
-        return None;
-    }
-    let words: Vec<_> = bytes.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
-    let fragments = read_pipeline_fragments(&words[1..]);
-    let [Some(packet), Some(pipeline_meta), Some(code), Some(program_meta)] = fragments.as_slice() else {
-        return None;
-    };
-    let code_hash = blake3::hash(code);
-    let selected = *all || hashes.contains(&code_hash);
-    if !selected && !capture_root && layouts.is_empty() {
-        return None;
-    }
-    let container = victory_shader::emit::fspx_compute_container(
-        packet, pipeline_meta, code, program_meta, None,
-    ).ok()?;
-    let digest = blake3::hash(&container);
-    if capture_root {
-        tracing::info!(signature = words[0], %digest, %code_hash, "split FSPX root signature");
-    }
-    let inline = (!layouts.is_empty())
-        .then(|| root::fingerprint(words[0] as usize))
-        .flatten()
-        .and_then(|signature| layouts.get(&(digest, signature)).copied());
-    if !selected && inline.is_none() {
-        return None;
-    }
-    let container = if let Some(inline) = inline {
-        victory_shader::emit::fspx_compute_container(
-            packet, pipeline_meta, code, program_meta, Some(inline),
-        ).ok()?
-    } else {
-        container
-    };
-    let result = pipeline::create_split_compute(&container, iid, out);
-    if inline.is_some() {
-        tracing::info!(%digest, result = format_args!("{result:#x}"), "split FSPX constants pipeline");
-    }
-    tracing::info!(%code_hash, result = format_args!("{result:#x}"), "split FSPX pipeline creation");
-    (result >= 0).then_some(result)
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn inspect_pipeline_fragments<const SLOT: usize>(calls: u32, words: &[u64]) {
-    use victory_shader::gfx10::{self, Encoding};
-    let fragments = read_pipeline_fragments(words);
-    let code_fields: &[usize] = if SLOT == 0x1c8 { &[2, 4] } else { &[2] };
-    for &field in code_fields {
-        let Some(code) = fragments[field].as_deref() else { continue };
-        let digest = blake3::hash(code);
-        match gfx10::decode(code) {
-            Ok(instructions) => {
-                let nops = instructions.iter().filter(|op| matches!(op.name(), Some("s_nop" | "v_nop"))).count();
-                let unnamed = instructions.iter().filter(|op| op.name().is_none()).count();
-                let memory = instructions.iter().filter(|op| {
-                    matches!(
-                        op.encoding,
-                        Encoding::Smem | Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg
-                            | Encoding::Flat | Encoding::Global | Encoding::Scratch
-                    )
-                }).count();
-                let last = instructions.last().and_then(|op| op.name());
-                tracing::info!(
-                    slot = format_args!("{:#x}", SLOT), calls, field, bytes = code.len(),
-                    %digest, instructions = instructions.len(), nops, unnamed, memory,
-                    ?last, "pipeline code decoded"
-                );
-            }
-            Err(error) => tracing::info!(
-                slot = format_args!("{:#x}", SLOT), calls, field, bytes = code.len(),
-                %digest, %error, "pipeline code did not decode"
-            ),
-        }
-    }
-    if SLOT == 0x218
-        && let [Some(packet), Some(pipeline_meta), Some(code), Some(program_meta)] = fragments.as_slice()
-    {
-        let translated = victory_shader::emit::fspx_compute_container(packet, pipeline_meta, code, program_meta, None)
-            .and_then(|bytes| victory_shader::emit::translate(&bytes));
-        match translated {
-            Ok(shader) => tracing::info!(calls, bytes = shader.dxil.len(), "split FSPX translated"),
-            Err(error) => tracing::info!(calls, %error, "split FSPX translation failed"),
-        }
-    }
 }
 
 /// The host device's state: the console's device is removed when the host's is

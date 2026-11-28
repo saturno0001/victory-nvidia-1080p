@@ -165,77 +165,12 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
-/// D3D12 CopyResource permits a bitwise R32_UINT to RGB9E5 copy of matching
-/// textures. Check the host descriptions because either copy may have lost
-/// levels or changed layout since the title described it.
-fn direct_alias_compatible(from: &D3D12_RESOURCE_DESC, to: &D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_UINT};
-    from.Format == DXGI_FORMAT_R32_UINT
-        && to.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP
-        && matches!(from.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D | D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-        && from.Dimension == to.Dimension
-        && from.Width == to.Width
-        && from.Height == to.Height
-        && from.DepthOrArraySize == to.DepthOrArraySize
-        && from.MipLevels == to.MipLevels
-        && from.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
-        && to.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
-        && from.SampleDesc.Count == 1
-        && to.SampleDesc.Count == 1
-        && from.SampleDesc.Quality == to.SampleDesc.Quality
-}
-
-#[cfg(test)]
-mod alias_tests {
-    use super::*;
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
-    };
-
-    #[test]
-    fn direct_alias_copy_requires_the_supported_formats_and_matching_host_shapes() {
-        let source = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 768,
-            Height: 192,
-            DepthOrArraySize: 6,
-            MipLevels: 4,
-            Format: DXGI_FORMAT_R32_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let target = D3D12_RESOURCE_DESC {
-            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
-            ..source
-        };
-        assert!(direct_alias_compatible(&source, &target));
-        let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..source };
-        let volume_view = D3D12_RESOURCE_DESC { Dimension: volume.Dimension, ..target };
-        assert!(direct_alias_compatible(&volume, &volume_view));
-        assert!(!direct_alias_compatible(&target, &source));
-        for unlike in [
-            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..target },
-            D3D12_RESOURCE_DESC { Width: 384, ..target },
-            D3D12_RESOURCE_DESC { Height: 96, ..target },
-            D3D12_RESOURCE_DESC { MipLevels: 3, ..target },
-            D3D12_RESOURCE_DESC { DepthOrArraySize: 1, ..target },
-            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..target },
-            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..target },
-            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..target },
-        ] {
-            assert!(!direct_alias_compatible(&source, &unlike));
-        }
-    }
-}
-
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are. `VICTORY_ALIAS_DIRECT_COPY=1` uses one
-/// CopyResource for the supported R32_UINT to RGB9E5 pair. Other pairs
-/// copy through a buffer. Recorded the first time the list reads the view
+/// layer are copied as they are, through a buffer (the host copies between
+/// two formats of one texel width in no other way). Recorded the first time
+/// the list reads the view
 /// and again whenever the list used `source` in another way since (wrote
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
@@ -253,16 +188,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // SAFETY: both resources are live. The check is for their host shape.
-    let direct = *DIRECT.get_or_init(|| crate::switch::on("VICTORY_ALIAS_DIRECT_COPY"))
-        && unsafe { direct_alias_compatible(&from.GetDesc(), &to.GetDesc()) };
-    let through = if direct {
-        None
-    } else {
+    let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        Some(match map.get(&(placed as usize)) {
+        match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
                 // SAFETY: live textures.
@@ -343,7 +272,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 map.insert(placed as usize, through.clone());
                 through
             }
-        })
+        }
     };
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
@@ -363,34 +292,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
-    list.flush_packed_mesh();
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
-    if let Some(through) = through {
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-        record_alias_through(list, to, from, &through);
-    } else {
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        FIRST.call_once(|| tracing::info!("using direct R32_UINT to RGB9E5 texture alias copies"));
-        #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("alias_direct copy of {source:?} into {placed:?}"));
-        // SAFETY: separate live textures of compatible formats and shapes;
-        // the list holds them in COPY_SOURCE and COPY_DEST respectively.
-        unsafe { list.list.CopyResource(to, from) };
-    }
-    // A draw that also writes the source (a view of it handled before
-    // this one) needs it in that state again; the next read of the alias
-    // then copies once more, as it must after a write.
-    if let Some(before) = before
-        && before & TARGET_OR_UNORDERED != 0
-    {
-        crate::list::ensure_state(list, source, before);
-    }
-    true
-}
-
-fn record_alias_through(list: &HostList, to: &ID3D12Resource, from: &ID3D12Resource, through: &Through) {
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -412,6 +315,8 @@ fn record_alias_through(list: &HostList, to: &ID3D12Resource, from: &ID3D12Resou
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -431,6 +336,15 @@ fn record_alias_through(list: &HostList, to: &ID3D12Resource, from: &ID3D12Resou
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    // A draw that also writes the source (a view of it handled before
+    // this one) needs it in that state again; the next read of the alias
+    // then copies once more, as it must after a write.
+    if let Some(before) = before
+        && before & TARGET_OR_UNORDERED != 0
+    {
+        crate::list::ensure_state(list, source, before);
+    }
+    true
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
@@ -1167,7 +1081,6 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
-    list.flush_packed_mesh();
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if crate::pool::on() && !staging.uploaded.load(Relaxed) {
@@ -2668,7 +2581,7 @@ mod allocation_costs {
                 seen.push(digest(&bytes));
             }
         }
-        let text: Vec<u8> = (0..400u32).map(|i| (i * 37 >> 2) as u8).collect();
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
         for at in 0..399 {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);
@@ -2686,7 +2599,7 @@ mod allocation_costs {
 
     #[test]
     fn a_digest_uses_xxh3_when_selected() {
-        if !std::env::var_os("VICTORY_TEXTURE_DIGEST").is_some_and(|v| v == "xxh3") {
+        if !std::env::var_os("VICTORY_TEXTURE_DIGEST").is_some_and(|value| value == "xxh3") {
             return;
         }
         let data: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(131) >> 2) as u8).collect();

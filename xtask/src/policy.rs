@@ -34,7 +34,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
-const SCREENSHOT: &str = "docs/capturas/barco-rtx-5060.png";
+const SCREENSHOTS: &[&str] = &[
+    "docs/capturas/barco-rtx-5060.png",
+    "docs/capturas/cinematica-rtx-5060.png",
+];
 const DEMONSTRATION_VIDEO: &str = "docs/capturas/gameplay-rua-rtx-5060.mp4";
 
 /// Signatures of formats that must never be committed.
@@ -74,7 +77,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
-        if path == SCREENSHOT {
+        if SCREENSHOTS.contains(&path.as_str()) {
             if content.len() > 4 * 1024 * 1024 || !content.starts_with(b"\x89PNG\r\n\x1a\n") {
                 violations.push(format!("{path}: expected a PNG up to 4 MiB"));
             }

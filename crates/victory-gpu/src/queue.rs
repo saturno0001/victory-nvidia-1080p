@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -828,7 +834,8 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
 /// What a list's bottom-of-pipe write stores when the list has run.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(all(windows, feature = "diagnostics")), derive(Copy))]
 pub(crate) enum Written {
     Value(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
@@ -836,13 +843,15 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    Occlusion(std::sync::Arc<crate::query::occlusion::Output>, usize),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
-    pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+    pub(crate) fn write(&self, at: *mut u8, bytes: usize) {
         let value = match self {
-            Written::Value(v) => v,
+            Written::Value(v) => *v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
@@ -852,6 +861,8 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
+            #[cfg(all(windows, feature = "diagnostics"))]
+            Written::Occlusion(output, index) => output.load(*index),
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
@@ -1371,7 +1382,7 @@ mod tests {
 
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
-        let (start, end) = (0xd0419_6698, 0xd0419_6690);
+        let (start, end) = (0x000d_0419_6698, 0x000d_0419_6690);
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);

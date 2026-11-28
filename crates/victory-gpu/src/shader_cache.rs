@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -35,6 +37,23 @@ pub fn use_shader_cache(dir: PathBuf) {
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Tag non-default modes used by the water shaders and other compute
+/// programs. Keep the default fingerprint so its warmed cache is reusable.
+fn append_water_translation_settings(
+    bytes: &mut Vec<u8>,
+    loops: Option<&str>,
+    first_init: Option<&str>,
+) {
+    match loops.map(str::trim) {
+        Some("0") => bytes.extend_from_slice(b"VICTORY_LOOPS_WAVE=0\0"),
+        Some("2") => bytes.extend_from_slice(b"VICTORY_LOOPS_WAVE=2\0"),
+        _ => {}
+    }
+    if first_init.map(str::trim) == Some("0") {
+        bytes.extend_from_slice(b"VICTORY_LDS_FIRST_INIT=0\0");
+    }
 }
 
 /// What identifies a translation beside its container: the translator
@@ -77,6 +96,8 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_LDS_LOOP_ATOMICS",
+            "VICTORY_LDS_BOUNDS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -95,26 +116,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
-        if std::env::var_os("VICTORY_DEFRAG_KEEP_FLOW").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"VICTORY_DEFRAG_KEEP_FLOW=1\0");
-        }
-        if std::env::var_os("VICTORY_TICKET_LEADER").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"VICTORY_TICKET_LEADER=1\0");
-        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        for (name, digests) in [
-            (b"VICTORY_SHADER_WIDE_DIGESTS\0".as_slice(), victory_shader::emit::wide_load_digests()),
-            (b"VICTORY_FLAT_PAGE_REUSE_DIGESTS\0".as_slice(), victory_shader::emit::flat_page_reuse_digests()),
-            (b"VICTORY_INDEXED_ROOT_SRV_DIGESTS\0".as_slice(), victory_shader::emit::indexed_root_srv_digests()),
-        ] {
-            if !digests.is_empty() {
-                bytes.extend_from_slice(name);
-                for digest in digests {
-                    bytes.extend_from_slice(digest);
-                }
-            }
-        }
+        append_water_translation_settings(
+            &mut bytes,
+            std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref(),
+            std::env::var("VICTORY_LDS_FIRST_INIT").ok().as_deref(),
+        );
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -146,10 +154,14 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -381,6 +393,29 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_translation_overrides_have_distinct_cache_tags() {
+        let tagged = |loops, first_init| {
+            let mut bytes = b"existing cache fingerprint".to_vec();
+            append_water_translation_settings(&mut bytes, loops, first_init);
+            bytes
+        };
+        let default = tagged(None, None);
+        assert_eq!(default, b"existing cache fingerprint");
+        assert_eq!(tagged(Some("1"), Some("1")), default);
+
+        let variants = [
+            default,
+            tagged(Some("0"), None),
+            tagged(Some("2"), None),
+            tagged(None, Some("0")),
+            tagged(Some("2"), Some("0")),
+        ];
+        let distinct = variants.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(distinct.len(), variants.len());
+        assert_eq!(tagged(Some(" 2 "), Some(" 0 ")), variants[4]);
+    }
 
     fn shader() -> HostShader {
         HostShader {

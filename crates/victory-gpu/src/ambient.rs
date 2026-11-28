@@ -726,8 +726,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("ambient [{role:?} setup]"));
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -739,38 +737,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, _name: &str, x, y, z| {
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("ambient [{role:?} {_name}]"));
+        let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, "keep", 8, 9, 1);
-                run(&pass.mean, "mean", 1, 1, 1);
+                run(&pass.keep, 8, 9, 1);
+                run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, "clamp", views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, "place", 8, 9, 1);
-                    run(&pass.gather, "gather", 20, 45, 1);
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
                 }
-                run(&pass.raise, "raise", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, "place", 8, 9, 1);
-                run(&pass.gather, "gather", 20, 45, 1);
-                run(&pass.reflect, "reflect", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| "after ambient".to_owned());
     true
 }
 

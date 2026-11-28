@@ -125,7 +125,6 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_ROOT_SRV_INDEX,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -306,45 +305,6 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
-/// The DXBC digests selected for wide dword loads even when bit 64 is off
-/// in VICTORY_SHADER_OPT. Use full 32-digit digests separated by commas.
-pub fn wide_load_digests() -> &'static [[u8; 16]] {
-    static DIGESTS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
-    DIGESTS.get_or_init(|| {
-        parse_shader_digests(&std::env::var("VICTORY_SHADER_WIDE_DIGESTS").unwrap_or_default())
-    })
-}
-
-/// DXBC digests whose adjacent global reads can share a page lookup.
-pub fn flat_page_reuse_digests() -> &'static [[u8; 16]] {
-    static DIGESTS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
-    DIGESTS.get_or_init(|| {
-        parse_shader_digests(&std::env::var("VICTORY_FLAT_PAGE_REUSE_DIGESTS").unwrap_or_default())
-    })
-}
-
-/// Mesh shader digests whose bounded root SRVs are indexed by a user word.
-pub fn indexed_root_srv_digests() -> &'static [[u8; 16]] {
-    static DIGESTS: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
-    DIGESTS.get_or_init(|| {
-        if std::env::var_os("VICTORY_ROOT_SRV_DIRECT").is_some() {
-            return Vec::new();
-        }
-        parse_shader_digests(&std::env::var("VICTORY_INDEXED_ROOT_SRV_DIGESTS").unwrap_or_default())
-    })
-}
-
-fn parse_shader_digests(value: &str) -> Vec<[u8; 16]> {
-    let mut digests: Vec<_> = value.split(',')
-        .map(str::trim)
-        .filter(|entry| entry.len() == 32 && entry.bytes().all(|b| b.is_ascii_hexdigit()))
-        .filter_map(|entry| u128::from_str_radix(entry, 16).ok().map(u128::to_be_bytes))
-        .collect();
-    digests.sort_unstable();
-    digests.dedup();
-    digests
-}
-
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
@@ -523,158 +483,6 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-/// Wraps the four fragments of a split FSPX compute descriptor in ACCC.
-/// The regular parser and translator then see the same packet and code.
-/// The optional inline layout comes from a verified root signature.
-pub fn fspx_compute_container(
-    packet: &[u8],
-    pipeline_meta: &[u8],
-    code: &[u8],
-    program_meta: &[u8],
-    inline: Option<crate::RootParam>,
-) -> Result<Vec<u8>, ShaderError> {
-    use crate::dxbc::{u16_at, u32_at};
-    if packet.len() != 28 || pipeline_meta.len() != 20 {
-        return Err(ShaderError::Malformed("invalid split FSPX packet or pipeline metadata size"));
-    }
-    if code.is_empty() || code.len() > 16 << 20 || !code.len().is_multiple_of(4) {
-        return Err(ShaderError::Malformed("invalid split FSPX code size"));
-    }
-    if program_meta.len() < 24
-        || program_meta.len() > 16 << 20
-        || !(program_meta.len() - 24).is_multiple_of(32)
-        || u32_at(program_meta, 0)? != 0x403
-        || u32_at(program_meta, 4)? as usize != program_meta.len() - 20
-        || u32_at(program_meta, 8)? as usize != code.len() / 4
-    {
-        return Err(ShaderError::Malformed("invalid split FSPX program metadata"));
-    }
-    let x = u32::from(u16_at(packet, 12)?);
-    let y = u32::from(u16_at(packet, 14)?);
-    let z = u32::from(u16_at(packet, 16)?);
-    if !(1..=1024).contains(&x)
-        || !(1..=1024).contains(&y)
-        || !(1..=64).contains(&z)
-        || x * y * z > 1024
-    {
-        return Err(ShaderError::Malformed("invalid split FSPX thread group"));
-    }
-    let mut inline_bytes = [0u8; 8];
-    let count = if let Some(root) = inline {
-        let sgprs = u8::try_from(root.sgprs)
-            .map_err(|_| ShaderError::Malformed("invalid inline FSPX constant width"))?;
-        if root.root != crate::RootType::Constants || root.table_offset_dwords != 0 {
-            return Err(ShaderError::Malformed("invalid inline FSPX constants"));
-        }
-        inline_bytes[..3].copy_from_slice(&[root.slot, root.user_data, sgprs]);
-        inline_bytes[4..].copy_from_slice(&root.base_register.to_le_bytes());
-        5
-    } else {
-        4
-    };
-    let parts = [
-        (0u32, packet),
-        (1, pipeline_meta),
-        (6, code),
-        (7, program_meta),
-        (crate::native::FSPX_INLINE_CONSTANTS, inline_bytes.as_slice()),
-    ];
-    let parts = &parts[..count];
-    let header_size = 16 + 16 * parts.len();
-    let size = header_size + parts.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
-    let mut fspx = Vec::with_capacity(size);
-    fspx.extend_from_slice(b"FSPX");
-    for word in [1, parts.len() as u32, size as u32] {
-        fspx.extend(word.to_le_bytes());
-    }
-    let mut offset = header_size as u32;
-    for &(kind, bytes) in parts {
-        let len = bytes.len() as u32;
-        for word in [kind, offset, len, 0] {
-            fspx.extend(word.to_le_bytes());
-        }
-        offset += len;
-    }
-    for &(_, bytes) in parts {
-        fspx.extend_from_slice(bytes);
-    }
-    Ok(container::build(&[(b"ACCC", &fspx)]))
-}
-
-#[cfg(test)]
-mod fspx_container_tests {
-    use super::{Container, FourCC, fspx_compute_container};
-    use crate::native::{HwStage, RootParam, RootType, StageIo, fspx_program};
-
-    #[test]
-    fn split_compute_pipeline_round_trips_through_the_native_parser() {
-        let mut packet = [0u8; 28];
-        for (i, size) in [8u16, 8, 1].into_iter().enumerate() {
-            let at = 12 + 2 * i;
-            packet[at..at + 2].copy_from_slice(&size.to_le_bytes());
-        }
-        packet[18] = 16; // Wave32.
-        let hash = [19u8; 20];
-        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm.
-        let mut meta = [0u8; 56];
-        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
-        meta[4..8].copy_from_slice(&36u32.to_le_bytes());
-        meta[8..12].copy_from_slice(&1u32.to_le_bytes());
-        meta[24] = 0x43;
-        let bytes = fspx_compute_container(&packet, &hash, &code, &meta, None).unwrap();
-        let container = Container::parse(&bytes).unwrap();
-        let program = fspx_program(container.part(FourCC::ACCC).unwrap().data).unwrap();
-        assert_eq!(program.stage, HwStage::Cs);
-        assert!(!program.wave64);
-        assert_eq!(program.code, code);
-        assert!(matches!(program.io, StageIo::Cs(io) if io.threads == [8, 8, 1]));
-        assert!(fspx_compute_container(&packet, &hash, &code[..3], &meta, None).is_err());
-        assert!(fspx_compute_container(&packet, &hash, &code, &meta[..24], None).is_err());
-        packet[12] = 0;
-        assert!(fspx_compute_container(&packet, &hash, &code, &meta, None).is_err());
-    }
-
-    #[test]
-    fn split_compute_checks_inline_constants_against_metadata_and_user_sgprs() {
-        let mut packet = [0u8; 28];
-        packet[12] = 1;
-        packet[14] = 1;
-        packet[16] = 1;
-        packet[24] = 14; // Seven user SGPRs.
-        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm.
-        let mut meta = [0u8; 88];
-        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
-        meta[4] = 68;
-        meta[8] = 1;
-        meta[24] = 0x41;
-        meta[28] = 2; // CBV.
-        meta[36..40].copy_from_slice(&502u32.to_le_bytes());
-        meta[44] = 4; // Descriptor width, independent of the user SGPR width.
-        meta[45] = 5;
-        meta[46] = 1;
-        meta[56] = 0x43;
-        let root = RootParam {
-            root: RootType::Constants,
-            table_offset_dwords: 0,
-            sgprs: 2,
-            base_register: 502,
-            user_data: 5,
-            slot: 1,
-        };
-        let parse = |root| {
-            let bytes = fspx_compute_container(&packet, &[0; 20], &code, &meta, root)?;
-            let container = Container::parse(&bytes)?;
-            fspx_program(container.part(FourCC::ACCC).unwrap().data)
-        };
-        assert!(parse(None).is_err());
-        assert!(parse(Some(RootParam { slot: 0, ..root })).is_err());
-        assert!(parse(Some(RootParam { sgprs: 3, ..root })).is_err());
-        let got = parse(Some(root)).unwrap();
-        assert_eq!(got.layout, [root]);
-        assert!(got.used.is_empty());
-    }
-}
-
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -703,8 +511,44 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
-/// Emits a program whose earlier stages already ran.
+/// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program
+/// that does not translate with the branches that close or leave its loops taken by each host
+/// wave together ([`loops_wave`]) is tried once more without them, as before that step: the
+/// underwater picture's program (`926c46bab3b86bd6`) translated before it and no longer did, so
+/// its dispatch was dropped and diving showed a field of white flares (#539, #570).
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let first = emit_once(c, native, p, st, io, res);
+    if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
+        return first;
+    }
+    LOOPS_OFF.with(|off| off.set(true));
+    let again = emit_once(c, native, p, st, io, res);
+    LOOPS_OFF.with(|off| off.set(false));
+    match again {
+        Ok(shader) => {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("WAVE-LOOPS left out: the program translates without them");
+            }
+            Ok(shader)
+        }
+        Err(_) => first,
+    }
+}
+
+thread_local! {
+    /// [`emit`]'s second try: [`loops_wave`] off.
+    static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One try of [`emit`].
+fn emit_once(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -817,7 +661,7 @@ pub fn emit(
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The volumetric light's two tiled programs (`CS_TransmissionVolumetrics_Tiled`
-        // and `_Tiled_LocalLights`, GTA VI 1.0.2.1) are of that shape too: groups of 64,
+        // and `_Tiled_LocalLights`, the game, build 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
@@ -827,8 +671,6 @@ pub fn emit(
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
         // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
-        let defrag_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
-            && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
                 c.digest,
@@ -838,7 +680,8 @@ pub fn emit(
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
             )
-            || defrag_kernel;
+            || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
+                && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
@@ -852,18 +695,6 @@ pub fn emit(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
-                if defrag_kernel
-                    && wide_on
-                    && std::env::var_os("VICTORY_DEFRAG_KEEP_FLOW").is_some_and(|v| v == "1")
-                {
-                    // The two console waves walk the heap independently.
-                    // Keep the EXEC-zero skips so an empty wave can leave.
-                    let again = widen(c, native, p, why, false, true);
-                    report("wave-wide defrag with original skips", &again);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
-                    }
-                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -1102,7 +933,83 @@ fn widen(
 }
 
 /// The translated program, and the wave size it requires of the host.
+/// Which programs get the branches that close or leave their loops taken by each host wave
+/// together where cross-lane code depends on the wave ([`emit_program`]):
+/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `2`: every compute program;
+/// - `0`: none, as before.
+fn loops_wave(native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs || LOOPS_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("2") => true,
+        _ => native.wave64 && lower::host_max_wave() == 32,
+    }
+}
+
+/// [`emit_program_plain`]; a program that comes out depending on the host's waves is
+/// translated once more with the per-lane branches that close or leave its loops taken by
+/// each host wave together ([`structure::structure_wide_host`]), and that translation is the
+/// one given if it needs no wider waves.
+///
+/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
+/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
+/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
+/// exchange between the halves of a console wave behind the loop saw a part of the wave.
+/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
+/// water2): the tiles with local lights never counted themselves in (the lanes without one
+/// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
+/// tiles of the water kept no light: dark rectangles beside lit objects.
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave))) = &first else {
+        return first;
+    };
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    match again {
+        Ok((shader, Some(w))) if w <= *wave => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+            }
+            lower::take_needs();
+            Ok((shader, Some(w)))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+            }
+            lower::set_needs(needs);
+            first
+        }
+    }
+}
+
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1180,7 +1087,7 @@ fn emit_program(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let parts = lower::Parts {
+    let l = lower::lower(&lower::Parts {
         native,
         p,
         st,
@@ -1190,27 +1097,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    };
-    let lower_program = || lower::lower(&parts);
-    let lower_program = || {
-        if matches!(native.io, crate::native::StageIo::Ms(_)) && indexed_root_srv_digests().contains(&c.digest) {
-            lower::with_indexed_root_srvs(lower_program)
-        } else {
-            lower_program()
-        }
-    };
-    let lower_program = || {
-        if flat_page_reuse_digests().contains(&c.digest) {
-            lower::with_flat_page_reuse(lower_program)
-        } else {
-            lower_program()
-        }
-    };
-    let l = if wide_load_digests().contains(&c.digest) {
-        lower::with_wide_loads(lower_program)?
-    } else {
-        lower_program()?
-    };
+    })?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -1537,18 +1424,6 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("127")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
-    }
-
-    #[test]
-    fn wide_load_selection_uses_full_deduplicated_digests() {
-        let first = "00000000000000000000000000000001";
-        let second = "AA46D0C16CB0027560F6BEF0648D958C";
-        let value = format!(" {second},wrong,{first},{second},a46d0c16cb0027560f6bef0648d958c");
-        assert_eq!(
-            parse_shader_digests(&value),
-            [1u128.to_be_bytes(), 0xaa46d0c16cb0027560f6bef0648d958cu128.to_be_bytes()]
-        );
-        assert!(parse_shader_digests("").is_empty());
     }
 
     #[test]
@@ -2807,6 +2682,142 @@ mod tests {
             }
             eprintln!("offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}", &out[0][..28]);
             assert_eq!(out[0][..28], want[..], "offsets {s0} and {s1}, four dwords a call: {wide}");
+        }
+    }
+
+    // Exercise the fixup with independent q/den/num, not only a complete
+    // division sequence: the important q=NaN corner cannot be assumed away.
+    fn div_fixup_corner_fixture() -> super::lower::Lowered {
+        let words: &[u32] = &[
+            0xBE85_0380,
+            0xF408_0202, 0xFA00_0000,
+            0xF408_0302, 0xFA00_0020,
+            0x340E_0084, // v7 = 16 * lane
+            0xE038_1000, 0x8002_0107, // load v1..v4 (q, denominator, numerator, pad)
+            0xD55F_0001, 0x040E_0501, // fixup v1, v1, v2, v3
+            0x340E_0082,
+            0xE070_1000, 0x8003_0107,
+            0xBF81_0000,
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 9,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                crate::UsedResource {
+                    kind: crate::ResourceType::Srv,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 4,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [12, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        l
+    }
+
+    #[test]
+    fn div_fixup_corner_program_lowers_without_gpu() {
+        let l = div_fixup_corner_fixture();
+        assert!(!l.dxil.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an explicitly available D3D12 adapter"]
+    fn div_fixup_corner_program_executes_on_gpu() {
+        let l = div_fixup_corner_fixture();
+        let dxil = l.dxil;
+        let host = super::host::Host::new(false).expect("D3D12 adapter required for this test");
+        let cs = super::HostShader {
+            stage: super::HwStage::Cs,
+            dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let cases: [(u32, u32, u32, u32); 12] = [
+            (0x7fc00000, 0x3f800000, 0x00000000, 0x00000000),
+            (0x7fc00000, 0xbf800000, 0x00000000, 0x80000000),
+            (0x7fc00000, 0xbf800000, 0x80000000, 0x00000000),
+            (0x7fc00000, 0x7f800000, 0x3f800000, 0x00000000),
+            (0x7fc00000, 0xff800000, 0x40400000, 0x80000000),
+            (0x7fc00000, 0x00000000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x7f800000, 0x7f800000),
+            (0x7fc00000, 0x3f800000, 0x3f800000, 0x7f800000),
+            (0x7fc00000, 0x00000000, 0x00000000, 0xffc00000),
+            (0x7fc00000, 0x7f800000, 0x7f800000, 0xffc00000),
+            (0x40000000, 0x3f800000, 0x7fa00000, 0x7fe00000),
+            (0x40000000, 0xffa00000, 0x3f800000, 0xffe00000),
+        ];
+        let inputs: Vec<u32> = cases.iter().flat_map(|&(q, d, n, _)| [q, d, n, 0]).collect();
+        let out = host.dispatch(&root, &pso, &super::host::Dispatch {
+            roots: vec![(0, super::host::Root::Constants(vec![0, 0, 0, 0, 0]))],
+            views: &[
+                super::host::View::Buffer { data: &inputs, stride: super::host::Stride::Raw },
+                super::host::View::RawUav(64),
+            ],
+            samplers: &[], groups: [1, 1, 1],
+        }).unwrap();
+        for (i, case) in cases.iter().enumerate() {
+            assert_eq!(out[0][i], case.3, "q={:#010x} den={:#010x} num={:#010x}", case.0, case.1, case.2);
         }
     }
 

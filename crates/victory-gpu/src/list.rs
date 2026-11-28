@@ -280,10 +280,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put there ([`idle_trim`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -309,6 +309,37 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+// Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
+// patch 13 (and the idle trim of its base).
+
+/// Idle lists destroyed by [`idle_trim`] since the start.
+#[cfg(windows)]
+pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After how many seconds an idle list nobody took is destroyed, with its
+/// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
+/// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
+/// neither: never, as before. The pool is last in, first out, so the
+/// oldest entries are the surplus of a spike.
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// How many of the first of `pushed_at` (oldest first) are older than
+/// `max_age` at `now`.
+#[cfg(windows)]
+fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
+    pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -324,13 +355,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -348,7 +379,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // Its submission has run: its prelude serves another list.
+            host.give_prelude();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -357,8 +393,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            // With `VICTORY_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+            // frames did not need for that long are destroyed, with their
+            // allocators. Their submissions have run, as every idle list's.
+            if let Some(secs) = idle_trim() {
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+                let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(idle);
+                drop(gone);
+            }
         }
     }
 }
@@ -1552,9 +1601,87 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// Queries are answered when resolved. Optional native occlusion queries
+/// use private heaps owned by the host command lists.
+extern "system" fn begin_query(_this: This, _heap: This, _kind: u32, _index: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::query::note(_kind, crate::query::Event::Begin, 1);
+        mark_occlusion(_this, _heap, _kind, _index, true);
+    }
+}
+
+extern "system" fn end_query(_this: This, _heap: This, _kind: u32, _index: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::query::note(_kind, crate::query::Event::End, 1);
+        mark_occlusion(_this, _heap, _kind, _index, false);
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn mark_occlusion(this: This, heap: This, kind: u32, index: u32, begin: bool) {
+    if kind != 0 || this.is_null() || heap.is_null() || !crate::query::occlusion::enabled() {
+        return;
+    }
+    if crate::query::occlusion::forwarding() {
+        if let Some(mailbox) = crate::query::occlusion::lookup(heap as usize)
+            && index < mailbox.count
+        {
+            external(this, Box::new(move |list| {
+                list.occlusion_delivery_mark(mailbox, index, begin);
+                false
+            }));
+        }
+    } else if !thin::put_occlusion(this, heap as usize, index, begin) {
+        record_occlusion(this, heap as usize, index, begin);
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn record_occlusion(this: This, heap: usize, index: u32, begin: bool) {
+    // A non-mergeable operation. Finish any draw held back by the indirect
+    // combiner before placing either boundary of the query.
+    if let Some(list) = host_list(this) {
+        let _ = list.occlusion_mark(heap, index, begin);
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn forward_occlusion_queries(
+    this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64,
+) -> bool {
+    use crate::query::{self, occlusion};
+    if kind != 0 || count == 0 || !occlusion::forwarding() {
+        return false;
+    }
+    let Some(mailbox) = occlusion::lookup(heap as usize) else { return false };
+    if first.checked_add(count).is_none_or(|end| end > mailbox.count) {
+        return false;
+    }
+    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else { return false };
+    if offset.checked_add(u64::from(count) * 8).is_none_or(|end| end > size) {
+        return false;
+    }
+    // SAFETY: the destination range above is inside the title's buffer.
+    let at = unsafe { data.add(offset as usize) } as usize;
+    external(this, Box::new(move |list| {
+        query::note(kind, query::Event::Resolve, 1);
+        query::note(kind, query::Event::Result, u64::from(count));
+        list.defer_occlusion_results(mailbox, first, count, at);
+        false
+    }))
+}
+
+extern "system" fn request_queries(
+    this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64,
+) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if forward_occlusion_queries(this, heap, kind, first, count, buffer, offset) {
+        return;
+    }
+    resolve_queries(this, heap, kind, first, count, buffer, offset);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1592,12 +1719,21 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::query::note(kind, crate::query::Event::Resolve, 1);
+        crate::query::note(kind, crate::query::Event::Result, u64::from(count));
+        if kind == OCCLUSION && crate::query::occlusion::enabled() {
+            let same_list = host_list_held(this).map_or(0, |list| list.occlusion_coverage(_heap as usize, _first, count));
+            crate::query::occlusion::resolve_requested(count, same_list);
+        }
+    }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
+            let what = if piece == 0 { what.clone() } else { Written::Value(0) };
             defer_write(this, at as u64, what, 8);
         }
     }
@@ -1932,6 +2068,15 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Every draw recorded since the start (the warm-up start watches it).
+static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
+pub(crate) fn draws_ever() -> u64 {
+    DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2222,20 +2367,10 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        #[cfg(feature = "diagnostics")]
-        let timed = list.time_title_barrier();
-        #[cfg(feature = "diagnostics")]
-        if timed {
-            list.note_op(|| "barrier title".into());
-        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
-        #[cfg(feature = "diagnostics")]
-        if timed {
-            list.note_op(|| "after title barrier".into());
-        }
     }
     #[cfg(not(windows))]
     let _ = (this, count);
@@ -2256,7 +2391,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
+    defer_write(this, address, what.clone(), 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
     }
@@ -2392,9 +2527,9 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
-    (30, resolve_queries as *const ()),        // 0xf0
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
+    (30, request_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
     (99, driver_hint as *const ()),            // 0x318
@@ -2461,6 +2596,18 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Only the oldest idle lists, those past the age, are stale (memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    #[cfg(windows)]
+    #[test]
+    fn only_the_oldest_idle_lists_are_stale() {
+        assert_eq!(stale([10, 20, 900, 950].into_iter(), 1000, 100), 2);
+        assert_eq!(stale([950u64].into_iter(), 1000, 100), 0);
+        assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
+        // A clock that reads earlier than a push does not make it stale.
+        assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

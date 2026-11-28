@@ -50,81 +50,37 @@ impl Slots {
         })
     }
 
-    fn of(n: usize, mut bits: u64, out: &mut Vec<u32>, which: &impl Fn(u32) -> bool) {
-        while bits != 0 {
+    fn ones(n: usize, mut bits: u64) -> impl Iterator<Item = u32> {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
             let slot = n as u32 * 64 + bits.trailing_zeros();
             bits &= bits - 1;
-            if which(slot) {
-                out.push(slot);
-            }
-        }
+            Some(slot)
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        use std::sync::atomic::Ordering::Acquire;
+        self.0.iter().enumerate().flat_map(|(n, bits)| Self::ones(n, bits.load(Acquire)))
     }
 
     /// Those that `which` says, in order.
     fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
-        }
-        out
+        self.iter().filter(|&slot| which(slot)).collect()
     }
 
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, Self::take_word(bits), &mut out, &|_| true);
+            if bits.load(Acquire) != 0 {
+                out.extend(Self::ones(n, bits.swap(0, AcqRel)));
+            }
         }
         out
-    }
-
-    fn take_word(bits: &std::sync::atomic::AtomicU64) -> u64 {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        if bits.load(Acquire) == 0 { 0 } else { bits.swap(0, AcqRel) }
-    }
-
-    /// The active slots of one part, then the changed slots that are not
-    /// among them. `parts` divides the number of bits in a word, so every
-    /// word uses the same mask before we enumerate its set bits.
-    fn take_with_part(&self, active: &Self, part: u32, parts: u32) -> Vec<u32> {
-        debug_assert!(parts != 0 && u64::BITS.is_multiple_of(parts) && part < parts);
-        debug_assert_eq!(self.0.len(), active.0.len());
-        let mask = (part..u64::BITS).step_by(parts as usize).fold(0u64, |mask, bit| mask | (1u64 << bit));
-        let mut slots = Vec::new();
-        let mut changed = Vec::new();
-        for (n, (pending, available)) in self.0.iter().zip(&active.0).enumerate() {
-            let pending = Self::take_word(pending);
-            let selected = available.load(std::sync::atomic::Ordering::Acquire) & mask;
-            Self::of(n, selected, &mut slots, &|_| true);
-            // A removed slot still needs a visit to discard its old range.
-            Self::of(n, pending & !selected, &mut changed, &|_| true);
-        }
-        slots.extend(changed);
-        slots
-    }
-}
-
-#[cfg(test)]
-mod buffer_sweep_slots_tests {
-    use super::Slots;
-
-    #[test]
-    fn sweeps_each_slot_once_and_keeps_changed_slots_that_were_removed() {
-        let active = Slots::new(205);
-        let changed = Slots::new(205);
-        for slot in [4, 7, 20, 39, 68, 132, 196] {
-            active.put(slot);
-        }
-        for slot in [4, 7, 63, 68, 69, 148, 203] {
-            changed.put(slot);
-        }
-
-        assert_eq!(
-            changed.take_with_part(&active, 4, 16),
-            [4, 20, 68, 132, 196, 7, 63, 69, 148, 203]
-        );
-        assert!(changed.take().is_empty());
-        assert_eq!(active.all(|_| true), [4, 7, 20, 39, 68, 132, 196]);
     }
 }
 
@@ -219,6 +175,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Occupied resource-retention slots, published under each slot's lock.
+    /// Eviction still checks the retained resource under that lock.
+    kept_slots: Option<Slots>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1048,6 +1007,27 @@ const COPIED_GRACE: u64 = 4;
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
 
+/// Whether a slot's table stamp ([`HostHeap::tabled`]: the frame a draw's
+/// table last showed it, plus one, in 31 bits; 0 never) is later than frame
+/// `cutoff`, seen from frame `frame`. A stamp without [`TABLED_READ`] counts
+/// too (a table showed the slot; whether the shader read it then is not
+/// known): the answer errs toward "used". For slot eviction
+/// (`crate::resource::slot_evict`; memory stack by skornuta,
+/// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+pub(crate) fn seen_since(stamp: u32, cutoff: u64, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    if stamp == 0 {
+        return false;
+    }
+    let mask = !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & mask;
+    let cut = (cutoff as u32).wrapping_add(1) & mask;
+    // Ages back from now, in the stamps' 31 bits.
+    let age = now.wrapping_sub(stamp) & mask;
+    let limit = now.wrapping_sub(cut) & mask;
+    age < limit
+}
+
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
 /// them through a table; of the latter, those a draw read again in the
@@ -1367,8 +1347,8 @@ impl Due {
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due { mut again, mut fresh } = self;
         // By the number of the write, counted over the run.
-        again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-        fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+        fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
         let (mut new, mut old) = (0, fresh.len());
@@ -2003,39 +1983,6 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
-/// Shader metadata indexed by host view slot. The CPU writes single
-/// dwords and shaders only read them, so both upload heap types work.
-fn stride_table(host: &crate::host::Host, prefer_local: bool) -> Option<(ID3D12Resource, u64, usize)> {
-    let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-    let local = prefer_local && stride_table_fits_local(host, bytes);
-    let mapped = local.then(|| host.mapped_card_buffer(bytes, false)).flatten();
-    let in_vram = mapped.is_some();
-    let (buffer, data) = mapped.or_else(|| host.upload_buffer(bytes))?;
-    // SAFETY: the buffer's whole mapping; a live buffer.
-    let gpu = unsafe {
-        std::ptr::write_bytes(data, 0, bytes as usize);
-        buffer.GetGPUVirtualAddress()
-    };
-    crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-    if prefer_local {
-        tracing::info!(in_vram, bytes, "view-slot stride table allocation");
-    }
-    Some((buffer, gpu, data as usize))
-}
-
-fn stride_table_fits_local(host: &crate::host::Host, bytes: u64) -> bool {
-    if !host.mapped_card_memory() {
-        return false;
-    }
-    // SAFETY: a plain query for the primary device node. On UMA both
-    // upload types live in L0 and moving the table buys no locality.
-    let props = unsafe { host.device.GetCustomHeapProperties(0, D3D12_HEAP_TYPE_GPU_UPLOAD) };
-    props.MemoryPoolPreference == D3D12_MEMORY_POOL_L1
-        && host.video_memory().is_some_and(|[budget, used, ..]| {
-            used.saturating_add(bytes) <= crate::resource::room_line(budget)
-        })
-}
-
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2112,9 +2059,22 @@ impl HostHeap {
             sampler,
         ));
         let strides = (!sampler)
-            .then(|| stride_table(host, crate::switch::on("VICTORY_CARD_VIEW_STRIDES")))
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let keep_slot_index = crate::asked_for!("VICTORY_SLOT_EVICT_INDEX");
+        #[cfg(feature = "diagnostics")]
+        let keep_slot_index = keep_slot_index || crate::ab::bit("VICTORY_SLOT_EVICT_INDEX").is_some();
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -2137,6 +2097,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_slots: keep_slot_index.then(|| Slots::new((count + extra) as usize)),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3173,6 +3134,58 @@ impl HostHeap {
         flipped + late_flipped
     }
 
+    /// For `crate::resource::slot_evict` (`VICTORY_SLOT_EVICT=1`; memory
+    /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0):
+    /// every slot (title or dynamic) showing one of the host textures `raws`
+    /// (raw pointers), as (index, raw, whether letting it go is safe, whether
+    /// a draw's table showed it after frame `cutoff`). Safe: a title slot a
+    /// draw read through a table lately, which that draw makes again by
+    /// itself (`HostHeap::mirror_after`). Slots only shaders pick by index
+    /// (nothing would make them again) and dynamic ones (a list not yet
+    /// reset) are not. The second answer is the slot's table stamp
+    /// ([`seen_since`]): a texture a draw reads through a table every frame
+    /// never asks for its host copy again, so its last use says nothing of
+    /// that.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+        indexed: bool,
+    ) -> Vec<(u32, usize, bool, bool)> {
+        let read = |i| {
+            let raw = {
+                let r = self.kept[i as usize].lock().unwrap_or_else(|e| e.into_inner());
+                windows::core::Interface::as_raw(r.as_ref()?) as usize
+            };
+            raws.contains(&raw).then(|| {
+                let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
+                (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+            })
+        };
+        if let Some(slots) = self.kept_slots.as_ref().filter(|_| indexed) {
+            slots.iter().filter_map(read).collect()
+        } else {
+            (0..self.kept.len() as u32).filter_map(read).collect()
+        }
+    }
+
+    /// Title slot `index` goes back to null at once, its host copy about to
+    /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
+    /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
+    /// there and goes now. True if the slot was made.
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        self.unmake(index);
+        true
+    }
+
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
@@ -3350,11 +3363,6 @@ impl HostHeap {
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
         self.buffers.all(|slot| slot % parts == part)
-    }
-
-    /// Select one rotating part of the active slots and drain all changes.
-    pub(crate) fn sweep_buffer_slots(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.changed.take_with_part(&self.buffers, part, parts)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -3646,7 +3654,20 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
-            std::mem::replace(&mut *slot, resource)
+            // Publish an incoming reference before releasing this lock so
+            // an indexed scan that sees it waits for the slot's contents.
+            if let Some(indexed) = &self.kept_slots
+                && slot.is_none()
+            {
+                indexed.put(index);
+            }
+            let old = std::mem::replace(&mut *slot, resource);
+            if let Some(indexed) = &self.kept_slots
+                && slot.is_none()
+            {
+                indexed.remove(index);
+            }
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -4171,30 +4192,6 @@ impl HostHeap {
             text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
         }
         Some(text)
-    }
-
-    /// The allocation behind the host descriptor, without looking up or
-    /// creating a new shadow of the title's buffer.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn buffer_placement(&self, index: u32) -> Option<String> {
-        let resource = self.kept_in(index)?;
-        // SAFETY: a retained resource and an initialized output structure.
-        let desc = unsafe { resource.GetDesc() };
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-            return None;
-        }
-        let mut heap = D3D12_HEAP_PROPERTIES::default();
-        let placed = unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_ok();
-        let title = self.made.get(index).and_then(|key| view_at(key as u32, (key >> 32) as u32))
-            .as_ref().and_then(buffer_range);
-        let memory = match (placed, heap.Type, heap.MemoryPoolPreference) {
-            (true, D3D12_HEAP_TYPE_DEFAULT, _) | (true, _, D3D12_MEMORY_POOL_L1) => "local",
-            (true, D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK, _)
-            | (true, _, D3D12_MEMORY_POOL_L0) => "system",
-            _ => "unknown",
-        };
-        Some(format!("title={title:#x?} bytes={} memory={memory} heap={} pool={} cpu_page={}",
-            desc.Width, heap.Type.0, heap.MemoryPoolPreference.0, heap.CPUPageProperty.0))
     }
 }
 
@@ -5703,6 +5700,39 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn retained_slot_index_matches_full_scan_after_slot_changes() {
+        let host = host().expect("a host device");
+        let mut heap = HostHeap::new(false, 128).expect("a view heap");
+        heap.kept_slots = Some(Slots::new(heap.kept.len()));
+        let (first, _) = host.upload_buffer(256).expect("a first buffer");
+        let (second, _) = host.upload_buffer(256).expect("a second buffer");
+        let first_raw = windows::core::Interface::as_raw(&first) as usize;
+        let second_raw = windows::core::Interface::as_raw(&second) as usize;
+        let wanted = [first_raw, second_raw].into_iter().collect();
+        let compare = |heap: &HostHeap| {
+            let full = heap.slots_showing(&wanted, 100, 50, false);
+            assert_eq!(heap.slots_showing(&wanted, 100, 50, true), full);
+            full.into_iter().map(|(i, raw, _, _)| (i, raw)).collect::<Vec<_>>()
+        };
+        assert!(compare(&heap).is_empty());
+
+        let dynamic = heap.dynamic(1).expect("a dynamic slot");
+        heap.keep(63, Some(first.clone()));
+        heap.keep(64, Some(first.clone()));
+        heap.keep(dynamic, Some(second.clone()));
+        assert_eq!(compare(&heap), [(63, first_raw), (64, first_raw), (dynamic, second_raw)]);
+
+        heap.keep(63, Some(second));
+        heap.keep(64, None);
+        heap.release(heap.id(), dynamic, 1);
+        assert_eq!(compare(&heap), [(63, second_raw), (dynamic, second_raw)]);
+        heap.keep(dynamic, None);
+        assert_eq!(compare(&heap), [(63, second_raw)]);
+        heap.keep(63, None);
+        assert!(compare(&heap).is_empty());
+    }
+
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
         (range.map(|v| (v.first, v.elements)), cut)
@@ -5984,50 +6014,6 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
-    }
-
-    #[test]
-    fn stride_tables_are_gpu_readable_in_either_upload_heap() {
-        let Some(host) = host() else { return };
-        let slots = [0, 830000, victory_shader::emit::SLOT_STRIDES_COUNT - 1];
-        let words = [8, 0x8000_0002, 0xc000_0004];
-        for prefer_local in [false, true] {
-            let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-            let local = prefer_local && stride_table_fits_local(host, bytes);
-            let (buffer, _, cpu) = stride_table(host, prefer_local).expect("stride table");
-            let mut heap = D3D12_HEAP_PROPERTIES::default();
-            // SAFETY: live committed allocation and writable heap properties.
-            unsafe { buffer.GetHeapProperties(Some(&mut heap), None).unwrap() };
-            assert_eq!(heap.Type, if local { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD });
-            if crate::switch::on("VICTORY_D3D12_WARP") {
-                assert_eq!(heap.Type, D3D12_HEAP_TYPE_UPLOAD, "UMA keeps ordinary uploads");
-            }
-            println!("stride table uses D3D12 heap type {}", heap.Type.0);
-            let result = host.read_back_buffer(24).unwrap();
-            for write in [false, true] {
-                let list = host.new_list().unwrap();
-                for (i, (slot, word)) in slots.into_iter().zip(words).enumerate() {
-                    // SAFETY: indices lie within the mapping and neither
-                    // the allocation nor the readback is in flight.
-                    unsafe {
-                        if write {
-                            (cpu as *mut u32).add(slot as usize).write_volatile(word);
-                        }
-                        list.list.CopyBufferRegion(&result, i as u64 * 4, &buffer, u64::from(slot) * 4, 4);
-                    }
-                }
-                list.close();
-                host.execute_sync_internal(&list);
-                let mut data = std::ptr::null_mut();
-                // SAFETY: the queue has finished writing three dwords.
-                unsafe {
-                    let read = D3D12_RANGE { Begin: 0, End: 12 };
-                    result.Map(0, Some(&read), Some(&mut data)).unwrap();
-                    assert_eq!(data.cast::<[u32; 3]>().read(), if write { words } else { [0; 3] });
-                    result.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-                }
-            }
-        }
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

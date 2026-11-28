@@ -132,27 +132,6 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 /// # Safety
 /// An open list.
 unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
-    // SAFETY: an open list.
-    unsafe {
-        wait(host, list, D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        })
-    };
-}
-
-/// Synchronize selected stages with a global barrier. Legacy adapters
-/// keep the full wait regardless of the requested scopes.
-///
-/// # Safety
-/// An open list and scopes covering the dependencies at this point.
-unsafe fn wait(
-    host: &Host,
-    list: &ID3D12GraphicsCommandList,
-    barrier: D3D12_GLOBAL_BARRIER,
-) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -169,11 +148,17 @@ unsafe fn wait(
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+            let all = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
             list.Barrier(&[D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
                 NumBarriers: 1,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: &barrier,
+                    pGlobalBarriers: all.as_ptr(),
                 },
             }]);
             return;
@@ -198,37 +183,6 @@ unsafe fn wait(
             },
         };
         list.ResourceBarrier(&[alias, uav]);
-    }
-}
-
-/// Keep the copy after all previous accesses and make it visible to
-/// all later accesses. The second wait can target the writes made by
-/// the copy without changing the wait for its inputs.
-///
-/// # Safety
-/// An open list and live buffer ranges on distinct resources.
-unsafe fn copy_with_waits(
-    host: &Host,
-    list: &ID3D12GraphicsCommandList,
-    (to, at): (&ID3D12Resource, u64),
-    (from, offset): (&ID3D12Resource, u64),
-    bytes: u64,
-    scoped: bool,
-) {
-    // SAFETY: the caller's buffer ranges and command list.
-    unsafe {
-        wait_for_all(host, list);
-        list.CopyBufferRegion(to, at, from, offset, bytes);
-        if scoped {
-            wait(host, list, D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-            });
-        } else {
-            wait_for_all(host, list);
-        }
     }
 }
 
@@ -263,9 +217,9 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        let scoped = crate::asked_for!("VICTORY_PLACED_COPY_SCOPED");
-        // SAFETY: an open list; live buffers (the list holds the copies
-        // and its scratch memory), with the ranges inside them.
+        // SAFETY (both): an open list; live buffers (the list holds the
+        // copies and its scratch memory), ranges inside them.
+        unsafe { wait_for_all(host, &self.list) };
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -275,25 +229,22 @@ impl HostList {
                         return false;
                     };
                     unsafe {
-                        wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
-                        wait_for_all(host, &self.list);
                     }
                 } else {
-                    unsafe {
-                        copy_with_waits(host, &self.list, (&to.buffer, at), (&from.buffer, offset), len as u64, scoped)
-                    };
+                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                copy_with_waits(host, &self.list, (&to.buffer, at), (from, *offset), len as u64, scoped);
+                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
             },
             (None, None) => return false,
         }
+        unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -343,78 +294,6 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn copy_scopes_preserve_shader_writes_and_reads() {
-        let Some(host) = host() else { return };
-        const WORDS: usize = 64;
-        const BYTES: u64 = (WORDS * size_of::<u32>()) as u64;
-        let shader = compile(
-            r#"
-ByteAddressBuffer input : register(t0);
-RWByteAddressBuffer output : register(u0);
-[RootSignature("SRV(t0), UAV(u0)")]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
-    output.Store(i * 4, input.Load(i * 4) ^ 0x13579bdfu);
-}
-"#,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        ).unwrap();
-        // SAFETY: the bytecode and the root it embeds live through creation.
-        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            let root = host.device.CreateRootSignature(0, &shader).unwrap();
-            let pso = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
-                ..Default::default()
-            }).unwrap();
-            (root, pso)
-        };
-        let expected: [u32; WORDS] = std::array::from_fn(|i| 0x12340000 + i as u32 * 17);
-        let (input, cpu) = host.upload_buffer(BYTES).unwrap();
-        // SAFETY: the new upload has space for all the words.
-        unsafe { cpu.cast::<[u32; WORDS]>().write_volatile(expected) };
-        for scoped in [false, true] {
-            let src = host.uav_buffer(BYTES).unwrap();
-            let dst = host.uav_buffer(BYTES).unwrap();
-            let back = host.read_back_buffer(BYTES).unwrap();
-            let commands = host.new_list().unwrap();
-            let list = &commands.list;
-            // SAFETY: live resources of BYTES bytes and an open list.
-            unsafe {
-                list.SetComputeRootSignature(&root);
-                list.SetPipelineState(&pso);
-                list.SetComputeRootShaderResourceView(0, input.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
-                copy_with_waits(host, list, (&dst, 0), (&src, 0), BYTES, scoped);
-                list.SetComputeRootShaderResourceView(0, dst.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
-                wait_for_all(host, list);
-                list.CopyBufferRegion(&back, 0, &src, 0, BYTES);
-            }
-            assert_eq!(host.log_messages(), None, "recording with copy scopes {scoped}");
-            commands.close();
-            assert_eq!(host.log_messages(), None, "closing with copy scopes {scoped}");
-            host.execute_sync_internal(&commands);
-            // SAFETY: the queue completed and wrote the whole readback.
-            unsafe {
-                let mut data = std::ptr::null_mut();
-                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES as usize }), Some(&mut data)).unwrap();
-                let actual = data.cast::<[u32; WORDS]>().read();
-                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-                for (i, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
-                    assert_eq!(actual, expected, "copy scopes {scoped}, dword {i}");
-                }
-            }
-        }
-    }
-
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

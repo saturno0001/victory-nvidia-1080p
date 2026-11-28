@@ -440,7 +440,7 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+    RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -452,6 +452,17 @@ plain! {
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
+
+extern "system" fn resolve_queries(
+    this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64,
+) {
+    #[cfg(feature = "diagnostics")]
+    if super::forward_occlusion_queries(this, heap, kind, first, count, buffer, offset) {
+        return;
+    }
+    record_resolve_queries(this, heap, kind, first, count, buffer, offset);
+}
+
 const RESET: u64 = after(0);
 const CLOSE: u64 = after(1);
 const UPLOAD: u64 = after(2);
@@ -471,6 +482,25 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+#[cfg(feature = "diagnostics")]
+const OCCLUSION_BEGIN: u64 = after(18);
+#[cfg(feature = "diagnostics")]
+const OCCLUSION_END: u64 = after(19);
+
+/// Query markers carry an identity only. Translation never reads the
+/// title heap through this value.
+#[cfg(feature = "diagnostics")]
+pub(super) fn put_occlusion(this: This, heap: usize, index: u32, begin: bool) -> bool {
+    if !wanted() || !on() {
+        return false;
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    front.put(if begin { OCCLUSION_BEGIN } else { OCCLUSION_END }, &[heap as u64, u64::from(index)]);
+    true
+}
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -732,6 +762,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
+            #[cfg(feature = "diagnostics")]
+            OCCLUSION_BEGIN | OCCLUSION_END => super::record_occlusion(list, n, w[1] as u32, op == OCCLUSION_BEGIN),
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
@@ -970,7 +1002,7 @@ mod tests {
     fn a_target_is_the_one_at_the_call() {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
-        slot[1] = 99;
+        std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }

@@ -1,5 +1,17 @@
 # VIctory-NVIDIA 1080p
 
+## Versão 63b902f para RTX 5060
+
+[Baixar a versão testada](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-20261128)
+
+Esta revisão usa o perfil Series S, saída de 1920 × 1080, DLSS Quality e geração de quadros desligada. O perfil de lançamento desliga os dois passes de luz volumétrica da água avaliados no teste da RTX 5060.
+
+![Captura da versão 63b902f na RTX 5060, com leitura instantânea de 35,2 FPS](docs/capturas/cinematica-rtx-5060.png)
+
+A captura registra **35,2 FPS naquele instante da cinemática**. A tabela abaixo registra médias de jogo do perfil de referência anterior, na mesma RTX 5060 de 8 GB e com 16 GB de RAM.
+
+## Medições do perfil de referência
+
 **GTA VI v1.0.2.1 rodou no Windows 11 com uma RTX 5060 de 8 GB de VRAM, 16 GB de RAM e um Ryzen 7 7800X3D.** O perfil usa Series S, saída de 1920 × 1080 e DLSS Quality (entrada de 1280 × 720), com geração de quadros desligada.
 
 | Cena no perfil local | FPS médio | Tempo de quadro p95 |
@@ -21,13 +33,13 @@ As médias vêm dos intervalos entre apresentações em jogo. Foram medidos 15 s
 Instale Rust e Visual Studio Build Tools com o conjunto de ferramentas para C++. Na raiz do repositório, obtenha as bibliotecas de DLSS da NVIDIA e execute o perfil com o caminho do executável da sua cópia.
 
 ```powershell
-git clone https://github.com/saturno0001/victory-nvidia-1080p.git
+git clone --branch rtx5060-63b902f https://github.com/saturno0001/victory-nvidia-1080p.git
 Set-Location victory-nvidia-1080p
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File .\scripts\play-rtx-1080p.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-F3 abre o painel de desempenho. A base deste projeto é o VIctory-NVIDIA, distribuído sob GPL-3.0, com alterações locais no renderizador, no tradutor de shaders e na gestão de memória. [Revisão de origem](https://github.com/trustno1-coder/VIctory-NVIDIA/tree/d12eb1b23da4cad2f551a3dd49e82a87e564122a)
+F3 abre o painel de desempenho. Esta revisão é baseada no VIctory-NVIDIA, distribuído sob GPL-3.0, com ajustes locais de cache, compatibilidade e gestão de memória. [Revisão de origem](https://github.com/trustno1-coder/VIctory-NVIDIA/tree/63b902fe1720a5188ee79d94a88c8de0470f6349)
 
 ## Quick start for upstream VIctory-NVIDIA
 
