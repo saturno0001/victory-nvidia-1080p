@@ -1,12 +1,14 @@
 # VIctory-NVIDIA 1080p
 
-## Versão jogável com seletor de DLSS
+## Versão consolidada com seletor de DLSS
 
-[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-dlss-20261128)
+[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-consolidado-20261128)
 
 Extraia o ZIP em uma pasta nova. Execute `Get-NVIDIA-DLSS.cmd` uma vez. Clique duas vezes em `Jogar VIctory.cmd`, escolha Qualidade, Equilibrado, Desempenho, DLAA ou Desligado e indique a pasta da sua cópia do jogo.
 
-A saída fica em **1920 × 1080**, com geração de quadros desligada. O novo lançador abre **sem limite fixo de FPS**. O desempenho em jogo depende da cena e do PC. No PowerShell, use `-Dlss performance -Fps 30` para escolher o modo e o limite pelo comando.
+A build `363E54FA53EE` usa **1920 × 1080**, com geração de quadros desligada e sem trava de 30 FPS por padrão. O F1 salva opções de imagem e de FPS no lançador. Quando o catálogo local estiver disponível, o lançador prepara shaders conhecidos e até 32 pipelines antes de abrir. No PowerShell, use `-Dlss performance -Fps 30` para escolher o modo e o limite pelo comando.
+
+Inclui correções para paletas de texturas adjacentes, a tabela de páginas do terreno, a gravação do cache de pipelines e a interpolação das saídas dos shaders de malha. Os testes cobriram o tradutor e o preparo do cache. A madeira do cais e os 30 FPS estáveis ainda aguardam confirmação em jogo nesta build.
 
 ![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS na build anterior](docs/capturas/cinematica-rtx-5060.png)
 

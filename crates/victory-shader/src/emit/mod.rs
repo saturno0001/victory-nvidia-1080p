@@ -1135,11 +1135,13 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    // Vertex and mesh programs both describe interpolation of their
+    // per-vertex outputs in PSV0.
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+        let dxil_stage = if native.stage == HwStage::Ms { 13 } else { 1 };
+        vertex_output_interpolation(psv.data, dxil_stage, &mut outputs)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1251,6 +1253,7 @@ fn emit_program(
 /// OSG1 supplies the physical rows and columns used to match both tables.
 fn vertex_output_interpolation(
     mut data: &[u8],
+    dxil_stage: u8,
     outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
@@ -1267,7 +1270,7 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || info[24] != dxil_stage || info[29] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;

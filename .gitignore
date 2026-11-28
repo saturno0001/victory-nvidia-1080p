@@ -82,3 +82,6 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+/opcoes-f1.txt
+/data/
+/cache/

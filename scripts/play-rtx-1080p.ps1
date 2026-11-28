@@ -5,11 +5,31 @@ param(
     [ValidateSet('quality', 'balanced', 'performance', 'dlaa', 'off')]
     [string]$Dlss,
     [ValidateRange(1, 1000)]
-    [int]$Fps
+    [int]$Fps,
+    [switch]$Retomar,
+    [switch]$SomentePreparo
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+foreach ($item in Get-ChildItem Env:VICTORY_*) {
+    if ($item.Name -notin 'VICTORY_GAME_DIR','VICTORY_STREAMLINE_DIR') {
+        [Environment]::SetEnvironmentVariable($item.Name, $null, 'Process')
+    }
+}
+$menuFile = Join-Path $root 'opcoes-f1.txt'
+$saved = @{}
+if (Test-Path -LiteralPath $menuFile) {
+    foreach ($line in Get-Content -LiteralPath $menuFile) {
+        if ($line -match '^(VICTORY_[A-Z0-9_]+)=(.*)$') { $saved[$Matches[1]] = $Matches[2] }
+    }
+}
+if (-not $Dlss -and $Retomar -and $saved.VICTORY_MENU_DLSS -in 'quality','balanced','performance','dlaa','off') {
+    $Dlss = $saved.VICTORY_MENU_DLSS
+}
+$defaultDlss = if ($saved.VICTORY_MENU_DLSS -in 'quality','balanced','performance','dlaa','off') {
+    $saved.VICTORY_MENU_DLSS
+} else { 'quality' }
 
 if (-not $Dlss) {
     $modes = @{'1' = 'quality'; '2' = 'balanced'; '3' = 'performance'; '4' = 'dlaa'; '5' = 'off'}
@@ -20,10 +40,9 @@ if (-not $Dlss) {
     Write-Host '  4  DLAA'
     Write-Host '  5  DLSS Desligado'
     do {
-        $choice = (Read-Host 'Modo [1] ou Q para sair').Trim()
+        $choice = (Read-Host "Modo [$defaultDlss] ou Q para sair").Trim()
         if ($choice -eq 'q') { exit 0 }
-        if (-not $choice) { $choice = '1' }
-        $Dlss = $modes[$choice]
+        $Dlss = if ($choice) { $modes[$choice] } else { $defaultDlss }
         if (-not $Dlss) { Write-Host 'Escolha um numero de 1 a 5.' }
     } until ($Dlss)
 }
@@ -188,11 +207,52 @@ $profile = @{
 foreach ($entry in $profile.GetEnumerator()) {
     [Environment]::SetEnvironmentVariable($entry.Key, [string]$entry.Value, 'Process')
 }
+$editable = @('VICTORY_FPS_LINE','VICTORY_PANEL','VICTORY_FULLSCREEN','VICTORY_MOUSE_CAPTURE',
+    'VICTORY_IME_ENGLISH','VICTORY_DLSS_PRESET','VICTORY_AMBIENT','VICTORY_AMBIENT_SPECULAR','VICTORY_AMBIENT_AIR',
+    'VICTORY_BVH_BUILDER','VICTORY_WATER_LIGHT','VICTORY_LEAVE_OUT','VICTORY_EARLY_DEPTH','VICTORY_WC_NO_BACK',
+    'VICTORY_SOFT_VIEWS','VICTORY_TEXTURE_NO_WAIT','VICTORY_RELAY','VICTORY_CARD_STEPS',
+    'VICTORY_INDIRECT_BATCH','VICTORY_CARD_BUFFERS_MIN_KB','VICTORY_SYNC_IN_PLACE')
+foreach ($key in $editable) {
+    if ($saved.ContainsKey($key)) {
+        [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
+    }
+}
+$env:VICTORY_MENU_FILE = $menuFile
+$env:VICTORY_MENU_PLAY = $PSCommandPath
+$env:VICTORY_MENU_ARGS = "-Retomar -Exe '$($title.Replace("'", "''"))'"
+$env:VICTORY_MENU_CONSOLE = 'series-s'
+$env:VICTORY_MENU_RES = '1440'
+$env:VICTORY_MENU_FRAMEGEN = '0'
+$env:VICTORY_MENU_DLSS = $Dlss
+$fpsLimit = if ($PSBoundParameters.ContainsKey('Fps')) { $Fps } elseif ($saved.VICTORY_MENU_FPS -in '30','60','120','1000') {
+    [int]$saved.VICTORY_MENU_FPS
+} else { 1000 }
+$env:VICTORY_MENU_FPS = [string]$fpsLimit
 $env:VICTORY_DLSS = if ($Dlss -eq 'off') { '0' } else { '1' }
 $env:VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { $null } else { $Dlss }
-$env:VICTORY_FRAME_INTERVAL_US = if ($PSBoundParameters.ContainsKey('Fps')) { [string][int][math]::Round(1000000 / $Fps) } else { '1000' }
+$env:VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsLimit)
 $env:VICTORY_LOG = 'warn,victory_gpu::frame=info,victory_gpu::streamline=info'
-$cap = if ($PSBoundParameters.ContainsKey('Fps')) { "Limite de $Fps FPS" } else { 'Sem limite fixo de FPS' }
-Write-Host "Abrindo em 1920 x 1080 | Modo $Dlss | $cap"
+$env:VICTORY_GAME_DIR = Split-Path -Parent $title
+$env:VICTORY_HOME = $root
+$build = (Get-FileHash -LiteralPath $runnerPath).Hash
+$env:VICTORY_CACHE_DIR = Join-Path $root "cache/$($build.Substring(0,12))"
+$env:VICTORY_DATA_DIR = Join-Path $root 'data'
+$catalog = Join-Path $env:VICTORY_CACHE_DIR 'pipelines'
+$book = Join-Path $catalog 'known-shaders.bin'
+$cap = if ($fpsLimit -eq 1000) { 'Sem trava de 30 FPS' } else { "Limite de $fpsLimit FPS" }
+Write-Host "Build $($build.Substring(0,12)) | 1920 x 1080 | DLSS $Dlss | $cap"
+$prepared = Join-Path $env:VICTORY_CACHE_DIR "preparo-$Dlss.ok"
+if ((Test-Path -LiteralPath $book) -and !(Test-Path -LiteralPath $prepared)) {
+    Write-Host 'Preparando shaders conhecidos antes de abrir...'
+    & $runnerPath translate --warm "$PSScriptRoot/shaders-observados.txt" --jobs 4 $book
+    if ($LASTEXITCODE) { throw "Falha no preparo de shaders ($LASTEXITCODE)." }
+    if (Test-Path -LiteralPath "$catalog/known-pipelines.bin") {
+        Write-Host 'Preparando um lote de 32 pipelines conhecidas...'
+        & $runnerPath warm --used --limit 32 --jobs 2
+        if ($LASTEXITCODE) { throw "Falha no preparo de pipelines ($LASTEXITCODE)." }
+    }
+    Set-Content -LiteralPath $prepared -Value $build
+}
+if ($SomentePreparo) { exit 0 }
 & $runnerPath run $title --console series-s --execute
 exit $LASTEXITCODE
