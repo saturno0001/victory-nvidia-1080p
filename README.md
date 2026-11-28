@@ -1,5 +1,15 @@
 # VIctory-NVIDIA 1080p
 
+## Versão de teste atual
+
+[Baixar o ZIP da build 63b902f](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-20261128) · [Código-fonte da build](https://github.com/saturno0001/victory-nvidia-1080p/tree/rtx5060-63b902f)
+
+![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS](docs/capturas/cinematica-rtx-5060.png)
+
+A captura mostra **35,2 FPS naquele instante da cinemática**. A build do ZIP usa saída de 1080p, DLSS Quality e geração de quadros desligada. A tabela a seguir descreve as medições do perfil de referência anterior.
+
+## Medições do perfil de referência
+
 **GTA VI v1.0.2.1 rodou no Windows 11 com uma RTX 5060 de 8 GB de VRAM, 16 GB de RAM e um Ryzen 7 7800X3D.** O perfil usa Series S, saída de 1920 × 1080 e DLSS Quality (entrada de 1280 × 720), com geração de quadros desligada.
 
 | Cena no perfil local | FPS médio | Tempo de quadro p95 |
