@@ -2,7 +2,7 @@
 
 The runtime builds everything on the user's machine from files the user
 supplies. The exceptions listed below cover the BCPack format tables and
-two screenshots that document the 1080p tests.
+the gameplay captures that document the 1080p tests.
 
 ## Not allowed
 
@@ -34,8 +34,9 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted as runtime data.
 
-`docs/capturas/casa-rtx-5060.png` and `docs/capturas/barco-rtx-5060.png`
-are gameplay captures from the local validation on the RTX 5060.
+`docs/capturas/casa-rtx-5060.png`, `docs/capturas/barco-rtx-5060.png`
+and `docs/capturas/gameplay-rua-rtx-5060.mp4` are gameplay captures
+from the local RTX 5060 setup.
 
 ## Where data lives
 

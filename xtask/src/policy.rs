@@ -38,6 +38,7 @@ const SCREENSHOTS: &[&str] = &[
     "docs/capturas/casa-rtx-5060.png",
     "docs/capturas/barco-rtx-5060.png",
 ];
+const DEMONSTRATION_VIDEO: &str = "docs/capturas/gameplay-rua-rtx-5060.mp4";
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -79,6 +80,12 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         if SCREENSHOTS.contains(&path.as_str()) {
             if content.len() > 4 * 1024 * 1024 || !content.starts_with(b"\x89PNG\r\n\x1a\n") {
                 violations.push(format!("{path}: expected a PNG up to 4 MiB"));
+            }
+            continue;
+        }
+        if path == DEMONSTRATION_VIDEO {
+            if content.len() > 8 * 1024 * 1024 || content.get(4..8) != Some(b"ftyp") {
+                violations.push(format!("{path}: expected an MP4 up to 8 MiB"));
             }
             continue;
         }

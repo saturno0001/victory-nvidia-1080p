@@ -12,6 +12,8 @@ As médias vêm dos intervalos entre apresentações em jogo. Foram medidos 15 s
 
 ## Capturas na RTX 5060
 
+[Vídeo de gameplay dirigindo pela rua (MP4, 32 segundos)](docs/capturas/gameplay-rua-rtx-5060.mp4)
+
 ![GTA VI, cena da cozinha na RTX 5060 com DLSS Quality](docs/capturas/casa-rtx-5060.png)
 
 ![GTA VI, barco diante da ponte na RTX 5060 com DLSS Quality](docs/capturas/barco-rtx-5060.png)
