@@ -1,12 +1,17 @@
 # VIctory-NVIDIA 1080p
 
-## Versão de teste atual
+## Versão jogável com seletor de DLSS
 
-[Baixar o ZIP da build 63b902f](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-20261128) · [Código-fonte da build](https://github.com/saturno0001/victory-nvidia-1080p/tree/rtx5060-63b902f)
+[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-dlss-20261128)
 
-![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS](docs/capturas/cinematica-rtx-5060.png)
+Extraia o ZIP em uma pasta nova. Execute `Get-NVIDIA-DLSS.cmd` uma vez. Clique duas vezes em `Jogar VIctory.cmd`, escolha Qualidade, Equilibrado, Desempenho, DLAA ou Desligado e indique a pasta da sua cópia do jogo.
 
-A captura mostra **35,2 FPS naquele instante da cinemática**. A build do ZIP usa saída de 1080p, DLSS Quality e geração de quadros desligada. A tabela a seguir descreve as medições do perfil de referência anterior.
+A saída fica em **1920 × 1080**, com geração de quadros desligada. O novo lançador abre **sem limite fixo de FPS**. O desempenho em jogo depende da cena e do PC. No PowerShell, use `-Dlss performance -Fps 30` para escolher o modo e o limite pelo comando.
+
+![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS na build anterior](docs/capturas/cinematica-rtx-5060.png)
+
+A captura mostra **35,2 FPS naquele instante da cinemática** na build de teste anterior. As médias de gameplay abaixo vêm do perfil local de referência.
+
 
 ## Medições do perfil de referência
 

@@ -1,9 +1,81 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Exe
+    [string]$Exe,
+    [string]$Runner,
+    [ValidateSet('quality', 'balanced', 'performance', 'dlaa', 'off')]
+    [string]$Dlss,
+    [ValidateRange(1, 1000)]
+    [int]$Fps
 )
 
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+
+if (-not $Dlss) {
+    $modes = @{'1' = 'quality'; '2' = 'balanced'; '3' = 'performance'; '4' = 'dlaa'; '5' = 'off'}
+    Write-Host 'Escolha o modo de imagem em 1920 x 1080'
+    Write-Host '  1  DLSS Qualidade (padrao)'
+    Write-Host '  2  DLSS Equilibrado'
+    Write-Host '  3  DLSS Desempenho'
+    Write-Host '  4  DLAA'
+    Write-Host '  5  DLSS Desligado'
+    do {
+        $choice = (Read-Host 'Modo [1] ou Q para sair').Trim()
+        if ($choice -eq 'q') { exit 0 }
+        if (-not $choice) { $choice = '1' }
+        $Dlss = $modes[$choice]
+        if (-not $Dlss) { Write-Host 'Escolha um numero de 1 a 5.' }
+    } until ($Dlss)
+}
+
+if (-not $Exe -and $env:VICTORY_GAME_DIR) {
+    $Exe = Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe'
+}
+if (-not $Exe) {
+    $beside = Join-Path $root 'game_scarlett_master.exe'
+    if (Test-Path -LiteralPath $beside -PathType Leaf) {
+        $Exe = $beside
+    } else {
+        $Exe = (Read-Host 'Cole o caminho da pasta do jogo ou do game_scarlett_master.exe').Trim().Trim('"').Trim("'")
+        if (-not $Exe) { exit 0 }
+    }
+}
+if (Test-Path -LiteralPath $Exe -PathType Container) {
+    $Exe = Join-Path $Exe 'game_scarlett_master.exe'
+}
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Executavel do jogo ausente em $Exe" }
+$title = (Resolve-Path -LiteralPath $Exe).Path
+
+if (-not $Runner) {
+    $Runner = Join-Path $root 'victory.exe'
+    if (-not (Test-Path -LiteralPath $Runner -PathType Leaf)) {
+        $Runner = Join-Path $root 'target/release/victory.exe'
+        if (-not (Test-Path -LiteralPath $Runner -PathType Leaf)) {
+            Push-Location -LiteralPath $root
+            try {
+                cargo build --release --locked -p victory --features diagnostics
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+                Pop-Location
+            }
+        }
+    }
+}
+$runnerPath = (Resolve-Path -LiteralPath $Runner).Path
+
+if ($Dlss -ne 'off') {
+    if (-not $env:VICTORY_STREAMLINE_DIR) {
+        $env:VICTORY_STREAMLINE_DIR = Join-Path $root 'nvidia-sdk/Streamline/bin/x64'
+    }
+    foreach ($dll in 'sl.interposer.dll', 'sl.dlss.dll', 'nvngx_dlss.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $env:VICTORY_STREAMLINE_DIR $dll) -PathType Leaf)) {
+            throw 'DLSS indisponivel. Execute Get-NVIDIA-DLSS.cmd na pasta do pacote e tente novamente.'
+        }
+    }
+}
+
 $profile = @{
+    VICTORY_CONSOLE = 'series-s'
     VICTORY_OUTPUT = ''
     VICTORY_UPSCALER = ''
     VICTORY_RENDER_SCALE = ''
@@ -13,11 +85,8 @@ $profile = @{
     VICTORY_NATIVE_1440P = '0'
     VICTORY_RENDER_1080P = '0'
     VICTORY_DISPLAY_MODE = '1920x1080'
-    VICTORY_DLSS = '1'
-    VICTORY_DLSS_MODE = 'quality'
     VICTORY_FRAMEGEN = '0'
     VICTORY_FRAMEGEN_X = '0'
-    VICTORY_FRAME_INTERVAL_US = '33333'
     VICTORY_AMBIENT_ONCE = '0'
     VICTORY_AMBIENT_AIR = '1.5'
     VICTORY_AMBIENT_SPECULAR = '1'
@@ -111,7 +180,19 @@ $profile = @{
     VICTORY_SHADER_WIDE_DIGESTS = ''
     VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TICKET_LEADER = '0'
-    VICTORY_RELAY_SPARSE_FETCH = '0'
+    VICTORY_FRAME_INTERVAL_MS = ''
+    VICTORY_KEYS = ''
+    VICTORY_KEYS_FILE = ''
+    VICTORY_FSR_PATH = ''
 }
-
-& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build diag -SeriesS -Dlss quality -NoFrameGenReady -Fps 30 -More $profile
+foreach ($entry in $profile.GetEnumerator()) {
+    [Environment]::SetEnvironmentVariable($entry.Key, [string]$entry.Value, 'Process')
+}
+$env:VICTORY_DLSS = if ($Dlss -eq 'off') { '0' } else { '1' }
+$env:VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { $null } else { $Dlss }
+$env:VICTORY_FRAME_INTERVAL_US = if ($PSBoundParameters.ContainsKey('Fps')) { [string][int][math]::Round(1000000 / $Fps) } else { '1000' }
+$env:VICTORY_LOG = 'warn,victory_gpu::frame=info,victory_gpu::streamline=info'
+$cap = if ($PSBoundParameters.ContainsKey('Fps')) { "Limite de $Fps FPS" } else { 'Sem limite fixo de FPS' }
+Write-Host "Abrindo em 1920 x 1080 | Modo $Dlss | $cap"
+& $runnerPath run $title --console series-s --execute
+exit $LASTEXITCODE
