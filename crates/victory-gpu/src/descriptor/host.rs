@@ -1131,6 +1131,8 @@ struct Waiting {
     /// Which write of the queue put it here: the pass hands it back with
     /// what it did, so a slot written again meanwhile stays as written.
     write: u64,
+    /// Last frame a supported material sampled this slot, plus one.
+    requested: u64,
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
@@ -1301,7 +1303,17 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, requested: 0, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+    }
+
+    fn prioritize(&mut self, index: u32, frame: u64) -> bool {
+        let Some(waiting) = self.slots.get_mut(&index) else { return false };
+        let seen = frame.saturating_add(1);
+        if waiting.requested >= seen {
+            return false;
+        }
+        waiting.requested = seen;
+        true
     }
 
     fn remove(&mut self, index: u32) {
@@ -1310,7 +1322,8 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
+    /// - first the ones a supported material sampled recently;
+    /// - then the ones looked at before (their memory was not mapped, or
     ///   only part of it): the look is a query, and memory that has
     ///   arrived since is what the title streamed in last;
     /// - then the others, the newest write first and the oldest next, in
@@ -1348,7 +1361,9 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.looks > 0 || w.mapped > 0 {
+                if w.requested != 0 && frame.saturating_sub(w.requested - 1) <= 8 {
+                    due.requested.push((index, w.write, again.then_some(w.checked)));
+                } else if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
                     // leaves a look, `partly` some bytes mapped.)
                     due.again.push((index, w.write, again.then_some(w.checked)));
@@ -1387,6 +1402,7 @@ pub(crate) enum Told {
 /// [`TextureQueue::checked`] says of them, and of the others.
 #[derive(Default)]
 struct Due {
+    requested: Vec<(u32, u64, Option<Checked>)>,
     again: Vec<(u32, u64, Option<Checked>)>,
     fresh: Vec<(u32, u64)>,
 }
@@ -1421,16 +1437,17 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
-        let retries = again.len().min(max);
-        let first_looks = fresh.len().min(max - retries);
+        let Due { requested, mut again, mut fresh } = self;
+        let preferred = requested.len().min(max);
+        let retries = again.len().min(max - preferred);
+        let first_looks = fresh.len().min(max - preferred - retries);
         let newest = first_looks.div_ceil(2);
         let oldest = first_looks / 2;
         order_ends(&mut again, retries, 0, |slot| slot.1);
         order_ends(&mut fresh, newest, oldest, |slot| slot.1);
-        let mut order = Vec::with_capacity(retries + first_looks);
-        let mut known = Vec::with_capacity(retries + first_looks);
-        for (index, write, checked) in again.into_iter().take(retries) {
+        let mut order = Vec::with_capacity(preferred + retries + first_looks);
+        let mut known = Vec::with_capacity(preferred + retries + first_looks);
+        for (index, write, checked) in requested.into_iter().take(preferred).chain(again.into_iter().take(retries)) {
             order.push((index, write));
             known.push(checked);
         }
@@ -1533,7 +1550,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, requested: 0, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2480,6 +2497,17 @@ impl HostHeap {
             return None;
         }
         self.marks.get(index)
+    }
+
+    /// Let a sampled texture use the existing upload budget before a
+    /// background refresh. Backoff and allocation limits still apply.
+    pub(crate) fn prioritize_texture(&self, index: u32, frame: u64) {
+        if index >= self.count || self.texture_slot_write(index) == Some(0) {
+            return;
+        }
+        if self.queue(super::queue_site::OTHER).prioritize(index, frame) {
+            tracing::debug!(index, frame, "sampled texture queued ahead of background refresh");
+        }
     }
 
     /// What the pass found of slots it took, each with the write it was
@@ -7060,6 +7088,32 @@ mod tests {
     /// The slots due come in their order with what the queue knew of each
     /// (a slot uploaded whole and waiting for a look again), as asked slot
     /// by slot.
+    #[test]
+    fn a_sampled_texture_precedes_refreshes_without_skipping_its_backoff() {
+        let mut q = TextureQueue::default();
+        q.written(30, 1, 0, false);
+        q.written(31, 1, 0, false);
+        let refresh = q.slots[&30].write;
+        let visible = q.slots[&31].write;
+        q.recheck(30, refresh, 4, (0x2000, 4096), 9, 0, 2);
+
+        assert_eq!(q.due(4, 1), [(30, refresh)]);
+        q.prioritize(31, 4);
+        let (order, known) = q.due_and_census(4).0.ordered(2);
+        assert_eq!(order, [(31, visible), (30, refresh)]);
+        assert_eq!(known, [None, q.checked(30)]);
+
+        q.hold(31, visible, 8);
+        q.prioritize(31, 5);
+        assert_eq!(q.due(5, 2), [(30, refresh)]);
+        assert_eq!(q.due(8, 1), [(31, visible)]);
+        assert_eq!(q.due(15, 1), [(30, refresh)]);
+
+        q.prioritize(31, 16);
+        q.written(31, 17, 17, false);
+        assert_eq!(q.due(17, 1), [(30, refresh)]);
+    }
+
     #[test]
     fn the_slots_due_come_with_what_is_known_of_them() {
         let mut q = TextureQueue::default();

@@ -1,8 +1,8 @@
 # VIctory-NVIDIA 1080p
 
-## Versão de teste com pré-compilação persistente
+## Versão de teste com texturas recuperadas na casa
 
-[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-cache-20261129)
+[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-texturas-20261130)
 
 Extraia o ZIP em uma pasta nova. Execute `Get-NVIDIA-DLSS.cmd` uma vez. Clique duas vezes em `Jogar VIctory.cmd`, escolha Qualidade, Equilibrado, Desempenho, DLAA ou Desligado e indique a pasta da sua cópia do jogo.
 
@@ -10,7 +10,11 @@ O perfil usa **1920 × 1080**, com geração de quadros desligada e sem trava de
 
 Na primeira abertura do ZIP, o VIctory registra os shaders e pipelines que encontrar. A partir da segunda abertura, percorre o catálogo disponível antes de iniciar o jogo e reutiliza o cache compatível do SSD e do driver. O primeiro preparo de um catálogo grande pode levar dezenas de minutos. Use `-SomentePreparo` para fazer essa etapa com o jogo fechado depois que o catálogo existir.
 
-A atualização agrupa cópias de memória para a GPU, melhora o reaproveitamento de uploads e libera buffers de trabalho ociosos. O preparo e a reutilização do cache passaram por teste na RTX 5060. A madeira do cais e os 30 FPS estáveis ainda aguardam confirmação em jogo nesta versão.
+A reserva para os alvos de renderização passou de 3 para 2 GiB no perfil de 1080p. Ao estabilizar na cozinha, essa reserva é liberada para a fila de texturas. Dois shaders de materiais também pedem prioridade para as texturas que vão usar. Na cena testada, forro, vigas, piso e móveis voltaram a exibir textura.
+
+![Cozinha com forro e vigas recuperados e contador de 22,4 FPS na RTX 5060](docs/capturas/cozinha-texturas-rtx-5060.png)
+
+O print mostra **22,4 FPS naquele instante**. Em oito segundos da mesma cena, a estimativa pela mediana do tempo de quadro passou de **20,8 para 21,8 FPS**, com saída de 1080p, DLSS Qualidade e geração de quadros desligada. O consumo mediano na RTX 5060 de 8 GB foi de **6,2 GiB dedicados** e **4,3 GiB compartilhados**, em um PC com **16 GB de RAM**. A meta segue em 30 FPS estáveis. A validação de materiais desta atualização se concentrou no interior da casa.
 
 ![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS na build anterior](docs/capturas/cinematica-rtx-5060.png)
 

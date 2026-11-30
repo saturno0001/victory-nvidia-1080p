@@ -34,8 +34,8 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted as runtime data.
 
-`docs/capturas/barco-rtx-5060.png`, `docs/capturas/cinematica-rtx-5060.png` and
-`docs/capturas/gameplay-rua-rtx-5060.mp4` are gameplay captures
+`docs/capturas/barco-rtx-5060.png`, `docs/capturas/cinematica-rtx-5060.png`,
+`docs/capturas/cozinha-texturas-rtx-5060.png` and `docs/capturas/gameplay-rua-rtx-5060.mp4` are gameplay captures
 from the local RTX 5060 setup.
 
 ## Where data lives

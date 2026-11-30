@@ -37,6 +37,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 const SCREENSHOTS: &[&str] = &[
     "docs/capturas/barco-rtx-5060.png",
     "docs/capturas/cinematica-rtx-5060.png",
+    "docs/capturas/cozinha-texturas-rtx-5060.png",
 ];
 const DEMONSTRATION_VIDEO: &str = "docs/capturas/gameplay-rua-rtx-5060.mp4";
 

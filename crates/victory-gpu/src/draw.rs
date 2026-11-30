@@ -1904,6 +1904,9 @@ impl State {
         if packed.is_none() {
             list.flush_packed_mesh();
         }
+        if !compute && crate::asked_for!("VICTORY_TEXTURE_VISIBLE_FIRST") {
+            self.prioritize_sampled_color(p);
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2869,6 +2872,53 @@ impl State {
             sync.publish.push((index, handle, key));
         }
         Some(n)
+    }
+
+    /// Raise the priority of texture slots read by the deferred color shaders
+    /// whose material layout has been verified. Both use u14 as a byte offset
+    /// into the raw buffer in graphics table 0, dword 688.
+    fn prioritize_sampled_color(&self, pipeline: &HostPipeline) {
+        let Some((stage, fields)) = pipeline.stages.iter().find_map(|stage| {
+            let fields: &[usize] = match stage.shader.hash.as_str() {
+                "573d1857e903fab5" => &[0],
+                "3711fdad456538a1" => &[0, 16, 32, 44],
+                _ => return None,
+            };
+            Some((stage, fields))
+        }) else {
+            return;
+        };
+        let translated = stage.translated();
+        let Some(offset) = translated.host.user_data.iter()
+            .find(|word| word.index == 14 && word.root == RootType::Constants)
+        else {
+            return;
+        };
+        let Some(Root::Table(table)) = self.roots_ref(false).first() else { return };
+        let Some(host) = self.heap_of(*table).and_then(|heap| heap.host()) else { return };
+        let Some(view) = crate::descriptor::view(table + 688 * 4) else { return };
+        let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else { return };
+        let record = u64::from(self.user_value(false, offset.slot, offset.root, offset.dword));
+        let size = fields[fields.len() - 1] + 4;
+        if record + size as u64 > len {
+            return;
+        }
+        let Some(address) = address.checked_add(record) else { return };
+        let mut material = [0; 48];
+        if !crate::host::read_into(address as *const u8, &mut material[..size]) {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut requested = [0; 4];
+        for (i, &field) in fields.iter().enumerate() {
+            let word = u32::from_le_bytes(material[field..field + 4].try_into().unwrap());
+            // The translated shader shifts the word left by five and back.
+            let index = (word & 0x07ff_ffff).min(999_999);
+            if !requested[..i].contains(&index) {
+                host.prioritize_texture(index, frame);
+            }
+            requested[i] = index;
+        }
     }
 
     /// Runs the pass that uploads textures picked by index
