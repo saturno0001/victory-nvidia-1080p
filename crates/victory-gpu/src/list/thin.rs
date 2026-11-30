@@ -164,7 +164,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Idle worker lists without host command lists.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -272,6 +272,14 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // SAFETY: the final reference owns the back. Submitted host lists
+            // and the objects those commands use moved to the queue together.
+            let back = unsafe { &mut *(inner.back as *mut List) };
+            drop(back.host.take());
+            back.earlier.clear();
+            back.gate.clear();
+            back.uploads.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            *back.state.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
             held(&BACKS).push(inner.back);
         }
     }
@@ -287,16 +295,14 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A worker list. Its first Reset acquires the host list.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed(kind, std::ptr::null(), ListMode::Worker)).cast_const().cast()
 }
 
 fn start() {
@@ -883,6 +889,70 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_back_returns_empty_and_keeps_submitted_parts() {
+        if crate::host::host().is_none() {
+            return;
+        }
+
+        let back = back_list(0);
+        let reset = [RESET | (1 << 16), 0];
+        assert!(super::super::host_list_held(back).is_none());
+        assert_eq!(translate(back, &reset, || false), (1, false));
+        assert!(super::super::host_list_held(back).is_some());
+        assert_eq!(translate(back, &[CLOSE], || false), (1, true));
+
+        let (taken, order) = super::super::detach(&[back, back]);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(order, [0, 0]);
+        assert!(super::super::host_list_held(back).is_none());
+        let (again, order) = super::super::detach(&[back]);
+        assert!(again.is_empty() && order.is_empty());
+
+        let recording = Recording::new(0);
+        let mut inner = held(&recording.inner);
+        inner.back = back as usize;
+        inner.chunks.push_back(reset.to_vec());
+        drop(inner);
+        recording.run();
+
+        let first = ValueWait { address: 0, comparison: 8, reference: 1, wide: false };
+        let second = ValueWait { reference: 2, ..first };
+        super::super::cut(back, first);
+        let mut src = [0u8; 4];
+        let mut dst = [0u8; 4];
+        // Deferred CPU copy marks the host list as having work before the wait.
+        super::super::host_list_held(back).unwrap().defer_copy(
+            dst.as_mut_ptr(),
+            src.as_mut_ptr(),
+            src.len(),
+        );
+        super::super::cut(back, second);
+        assert_eq!(translate(back, &[CLOSE], || false), (1, true));
+        let parts = super::super::detach_parts(&[back]);
+        assert_eq!(parts.len(), 2);
+        for (i, (waits, taken, order)) in parts.iter().enumerate() {
+            assert_eq!(waits.len(), 1);
+            assert_eq!(waits[0].reference, (i + 1) as u64);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(order, &[0]);
+        }
+        assert!(super::super::host_list_held(back).is_none());
+
+        // Abandon a further unsubmitted recording while the host list is open.
+        held(&recording.inner).chunks.push_back(reset.to_vec());
+        recording.run();
+        assert!(super::super::host_list_held(back).is_some());
+        drop(recording);
+        let mut idle = held(&BACKS);
+        let slot = idle.iter().position(|&ptr| ptr == back as usize).unwrap();
+        let back = idle.swap_remove(slot);
+        drop(idle);
+        // SAFETY: just removed this worker's Box from the pool.
+        let back = unsafe { Box::from_raw(back as *mut List) };
+        assert!(back.host.is_none() && back.earlier.is_empty() && back.gate.is_empty());
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.

@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -52,9 +52,16 @@ pub(crate) struct Job {
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     callbacks: Callbacks,
+    taken: AtomicBool,
 }
 
 impl Job {
+    /// A copy worker can start the job, or a rendering list can take it
+    /// back before any worker may use the staging buffer or texture.
+    fn take_owner(&self) -> bool {
+        !self.taken.swap(true, AcqRel)
+    }
+
     /// Calls `f` with whether the copy ran, immediately if already settled.
     pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
         self.callbacks.then(f);
@@ -128,6 +135,10 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
+fn registered(way: &[(u64, Arc<Job>)], serial: u64) -> Option<Taken> {
+    way.iter().find(|(id, _)| *id == serial).map(|(_, job)| Taken::Known(job.clone()))
+}
+
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if DISABLED.load(Acquire) {
         return None;
@@ -138,9 +149,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+    match copy.ahead.load(Acquire) {
+        NONE => {}
+        PENDING => {
+            let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            return registered(&way, copy.serial);
+        }
+        _ => return turned_down(),
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
@@ -156,33 +171,47 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
-        return turned_down();
-    }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        let _ = copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire);
         return turned_down();
     };
-    if super::no_wait() && super::fill_unlocked() {
-        staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
+    let expected = (super::no_wait() && super::fill_unlocked()).then(|| {
+        if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }
+    });
+    register(copy, staging, expected).or_else(turned_down)
+}
+
+fn register(copy: Arc<HostTexture>, staging: Arc<Staging>, expected: Option<u64>) -> Option<Taken> {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    // Publish the flag while holding the same lock as a reader of the job.
+    // A rendering list can take the texture while staging is being prepared.
+    match copy.ahead.compare_exchange(NONE, PENDING, AcqRel, Acquire) {
+        Ok(_) => {}
+        Err(PENDING) => return registered(&way, copy.serial),
+        Err(_) => return None,
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), callbacks: Callbacks::new() });
+    if let Some(expected) = expected {
+        staging.expected.store(expected, Relaxed);
+    }
+    let job = Arc::new(Job {
+        staging, copy, asked: std::time::Instant::now(), callbacks: Callbacks::new(), taken: AtomicBool::new(false),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
-    {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.push((job.copy.serial, job.clone()));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
-    }
+    way.push((job.copy.serial, job.clone()));
+    IN_FLIGHT.store(way.len(), Release);
     Some(Taken::New(job))
 }
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    if job.taken.load(Acquire) {
+        return;
+    }
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
 }
@@ -206,17 +235,24 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
-/// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
+/// A rendering list needs the texture. Take over an upload that no worker
+/// has started, or wait for the worker to release the texture after its fence.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+    if copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    if let Some((_, job)) = way.iter().find(|(serial, _)| *serial == copy.serial)
+        && job.take_owner()
+    {
+        let job = job.clone();
+        drop(way);
+        settle(vec![job], false);
+        return;
+    }
+    while copy.ahead.load(Acquire) == PENDING {
+        way = LANDED.wait(way).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -290,6 +326,10 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            jobs.retain(|job| job.take_owner());
+            if jobs.is_empty() {
+                continue;
+            }
             value += 1;
             let uploaded = !DISABLED.load(Acquire) && match self.copy(&jobs, value) {
                 Ok(()) => true,
@@ -360,6 +400,11 @@ impl Job {
 
 /// The jobs finished or were rejected before submission.
 fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
+    settle(jobs, uploaded);
+    crate::descriptor::host::flip_now();
+}
+
+fn settle(jobs: Vec<Arc<Job>>, uploaded: bool) {
     for job in &jobs {
         if uploaded {
             job.staging.uploaded.store(true, Relaxed);
@@ -368,6 +413,12 @@ fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
         }
         job.copy.ahead.store(if uploaded { DONE } else { LISTED }, Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    // Rendering lists can touch the resource once the worker releases it.
+    // They may hold locks needed by callbacks, so wake them before callbacks.
+    {
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        LANDED.notify_all();
     }
     for job in jobs.iter().filter(|_| uploaded) {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -397,7 +448,6 @@ fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }
-    crate::descriptor::host::flip_now();
 }
 
 #[cfg(test)]
@@ -419,6 +469,71 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_texture() -> This {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: private test memory stays mapped until process exit.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // SAFETY: the requested allocation is writable.
+        unsafe { at.write_bytes(0x71, len) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        texture
+    }
+
+    #[test]
+    fn foreground_upload_takes_over_before_a_worker_starts() {
+        let host = crate::host::host().expect("a D3D12 device for texture uploads");
+        let texture = test_texture();
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("background upload was not claimed") };
+        let list = host.new_list().unwrap();
+        let (notice, outcome) = std::sync::mpsc::channel();
+        job.then(move |copied| notice.send(copied).unwrap());
+        // The background job is registered, but not yet sent to a worker.
+        super::super::UPLOAD_STAGED.set(false);
+        super::super::upload_from(&list, texture, 0);
+        assert_eq!(copy.ahead.load(Acquire), LISTED);
+        assert!(super::super::UPLOAD_STAGED.get());
+        assert!(super::super::upload_listed(&list, texture, 0));
+        assert_eq!(outcome.try_recv(), Ok(false));
+        assert!(!job.take_owner(), "a worker cannot start a reclaimed job");
+        assert!(register(copy, job.staging.clone(), None).is_none(), "late preparation cannot regain ownership");
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn rendering_waits_for_active_copy_without_waiting_for_its_callbacks() {
+        use std::{sync::mpsc, time::Duration};
+        let texture = test_texture();
+        let copy = crate::resource::host_copy(texture).unwrap();
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("background upload was not claimed") };
+        assert!(job.take_owner());
+        let (finished, complete) = mpsc::channel();
+        let (allow_callback, release_callback) = mpsc::channel();
+        job.then(move |_| { let _ = release_callback.recv(); });
+        std::thread::scope(|scope| {
+            let (entered, started) = mpsc::channel();
+            let copy = &copy;
+            scope.spawn(move || {
+                entered.send(()).unwrap();
+                listed(copy);
+                finished.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let done_too_early = complete.recv_timeout(Duration::from_millis(40)).is_ok();
+            scope.spawn(move || settle(vec![job], false));
+            let done_without_callback = complete.recv_timeout(Duration::from_secs(2)).is_ok();
+            allow_callback.send(()).unwrap();
+            assert!(!done_too_early, "a running worker still owns the resource");
+            assert!(done_without_callback, "the worker's callback can depend on the recording thread");
+        });
+    }
 
     #[test]
     fn a_failed_upload_reports_failure_to_callbacks_added_before_and_after() {

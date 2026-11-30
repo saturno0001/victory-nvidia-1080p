@@ -337,6 +337,11 @@ wire_enum! {
     }
 }
 
+wire_struct! {
+    /// A global enhanced barrier synchronizes accesses without a texture layout change.
+    GlobalBarrier { sync_before: i32, sync_after: i32, access_before: i32, access_after: i32 }
+}
+
 wire_enum! {
     /// A command of a list, objects by id, views by what they hold.
     Cmd {
@@ -373,12 +378,15 @@ wire_enum! {
         31 Indirect { signature: u32, most: u32, args: u32, at: u64, count: u32, count_at: u64 },
         32 WriteImmediate { all: Vec<(Va, u32, i32)> },
         33 DepthBounds { min: f32, max: f32 },
+        /// Immediate CPU view and a slot of the submission's shader-visible heap.
+        34 ClearUav { heap: u32, slot: u32, view: Slot, res: u32, float: bool, bits: [u32; 4], rects: Vec<[i32; 4]> },
+        35 GlobalBarriers { groups: Vec<Vec<GlobalBarrier>> },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 33;
+const LAST_CMD: u8 = 35;
 
 impl Cmd {
     /// The commands of a list's bytes.
@@ -403,10 +411,15 @@ impl Cmd {
                     | Cmd::ResolveRegion { .. }
                     | Cmd::ClearDepth { .. }
                     | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUav { .. }
                     | Cmd::Discard { .. }
                     | Cmd::ResolveQuery { .. }
                     | Cmd::WriteImmediate { .. }
             )
+    }
+
+    pub fn is_barrier(&self) -> bool {
+        matches!(self, Cmd::Barriers { .. } | Cmd::GlobalBarriers { .. })
     }
 
     /// Whether it runs the pipeline bound.
@@ -814,6 +827,21 @@ pub(crate) mod tests {
             Cmd::DepthBounds {
                 min: 0.25,
                 max: 0.75,
+            },
+            Cmd::ClearUav {
+                heap: 2,
+                slot: 7,
+                view: view(),
+                res: 1,
+                float: true,
+                bits: [0x3f00_0000, 0x8000_0000, 0x7fc0_0001, 0],
+                rects: vec![[11, 13, 17, 19]],
+            },
+            Cmd::GlobalBarriers {
+                groups: vec![
+                    vec![GlobalBarrier { sync_before: 1, sync_after: 2, access_before: 0, access_after: 16 }],
+                    vec![GlobalBarrier { sync_before: 8, sync_after: 16, access_before: 4, access_after: 0 }; 2],
+                ],
             },
         ]
     }

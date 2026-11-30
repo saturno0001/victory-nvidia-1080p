@@ -459,9 +459,42 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
-/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+#[derive(Clone, Copy)]
+enum SmallPlacement {
+    Disabled,
+    SingleMip,
+    Any,
+}
+
+impl SmallPlacement {
+    fn read(value: Option<&str>) -> Self {
+        match value {
+            Some("0") => Self::Disabled,
+            Some("single-mip") => Self::SingleMip,
+            _ => Self::Any,
+        }
+    }
+
+    fn allows(self, desc: &D3D12_RESOURCE_DESC) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Any => true,
+            Self::SingleMip => {
+                let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && desc.DepthOrArraySize == 1
+                    && desc.MipLevels == 1
+                    && desc.SampleDesc.Count == 1
+                    && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+                    && desc.Flags & targets == D3D12_RESOURCE_FLAG_NONE
+            }
+        }
+    }
+}
+
+/// Requests 4 KiB placement where the host allows it. `VICTORY_POOL_SMALL=0`
+/// disables it; `single-mip` requests it for single-layer 2D textures with one
+/// mip and one sample, leaving mip chains on their default alignment.
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -474,13 +507,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 /// past the piece. Why the card faulted there is not proven; textures at
 /// 64 KiB multiples have none of that, for some memory (at most 60 KiB a
 /// small texture).
-fn small_placement() -> bool {
+fn small_placement(desc: &D3D12_RESOURCE_DESC) -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    static MODE: std::sync::OnceLock<SmallPlacement> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| SmallPlacement::read(std::env::var("VICTORY_POOL_SMALL").ok().as_deref())).allows(desc)
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -663,10 +696,10 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    d.Alignment = if small_placement(&d) { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -735,6 +768,34 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_placement_single_mip_excludes_arrays_volumes_chains_and_msaa() {
+        let one = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let single = SmallPlacement::read(Some("single-mip"));
+        assert!(single.allows(&one));
+        for incompatible in [
+            D3D12_RESOURCE_DESC { MipLevels: 0, ..one },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..one },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..one },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..one },
+            D3D12_RESOURCE_DESC { SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..one },
+            D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..one },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..one },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..one },
+        ] {
+            assert!(!single.allows(&incompatible));
+            assert!(SmallPlacement::read(None).allows(&incompatible));
+        }
+        assert!(SmallPlacement::read(Some("1")).allows(&one));
+        assert!(!SmallPlacement::read(Some("0")).allows(&one));
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {

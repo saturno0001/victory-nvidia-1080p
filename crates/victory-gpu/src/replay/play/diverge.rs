@@ -487,10 +487,8 @@ impl Player {
             .iter()
             .filter(|c| {
                 !c.works()
-                    && !matches!(
-                        c,
-                        Cmd::Barriers { .. } | Cmd::BeginQuery { .. } | Cmd::EndQuery { .. }
-                    )
+                    && !c.is_barrier()
+                    && !matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. })
             })
             .cloned()
             .collect();
@@ -763,6 +761,7 @@ impl Player {
                     Barrier::Uav { res, .. } => format!("uav {}", self.called(*res)),
                     Barrier::Alias { .. } => "alias".into(),
                 })),
+                Cmd::GlobalBarriers { .. } => since.push(format!("{c:?}")),
                 _ => {}
             }
             if c.works() {

@@ -20,19 +20,45 @@ pub(super) const FETCHED: usize = 1;
 
 static MOVED: Mutex<Option<HashMap<(u64, u64), Moved>>> = Mutex::new(None);
 
-/// Offsets `ranges` of the copy of `span` (title address, bytes) went `way`.
-pub(super) fn moved(way: usize, span: (u64, u64), ranges: impl Iterator<Item = (usize, usize)>) {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_diagnostics_do_not_scan_transfer_ranges() {
+        let visited = std::cell::Cell::new(false);
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            moved(UP, std::iter::once_with(|| {
+                visited.set(true);
+                ((u64::MAX, 64), std::iter::once((0, 64)))
+            }));
+        });
+        assert!(!visited.get());
+    }
+}
+
+/// Ranges of each copy (title address and size) that went `way` together.
+pub(super) fn moved<R>(way: usize, copies: impl Iterator<Item = ((u64, u64), R)>)
+where
+    R: Iterator<Item = (usize, usize)>,
+{
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
     let mut all = MOVED.lock().unwrap_or_else(|e| e.into_inner());
-    let m = all.get_or_insert_with(Default::default).entry(span).or_default();
-    // (Thousands of runs lie in one piece, one after the other.)
-    let mut last = u32::MAX;
-    for (from, to) in ranges.filter(|r| r.0 < r.1) {
-        m.bytes[way] += (to - from) as u64;
-        let (first, end) = ((from >> 16) as u32, ((to - 1) >> 16) as u32);
-        if (first, end) != (last, last) {
-            m.pieces[way].extend(first..=end);
+    let all = all.get_or_insert_with(Default::default);
+    for (span, ranges) in copies {
+        let m = all.entry(span).or_default();
+        // (Thousands of runs lie in one piece, one after the other.)
+        let mut last = u32::MAX;
+        for (from, to) in ranges.filter(|r| r.0 < r.1) {
+            m.bytes[way] += (to - from) as u64;
+            let (first, end) = ((from >> 16) as u32, ((to - 1) >> 16) as u32);
+            if (first, end) != (last, last) {
+                m.pieces[way].extend(first..=end);
+            }
+            last = end;
         }
-        last = end;
     }
 }
 

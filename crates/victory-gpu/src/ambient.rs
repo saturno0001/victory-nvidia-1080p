@@ -107,9 +107,28 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// of the picture's size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// This variant also reads view-space depth at the rays' resolution.
+pub(crate) const MISS_LINEAR_DEPTH: (u8, u32) = (1, 96);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+
+pub(crate) fn is_linear_miss_depth(
+    shader: &str,
+    image: &D3D12_RESOURCE_DESC,
+    depth: &D3D12_RESOURCE_DESC,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    shader == "06bb6e728c7c99bf"
+        && image.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && depth.Format == DXGI_FORMAT_R32_FLOAT
+        && image.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && depth.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && image.DepthOrArraySize == 1
+        && depth.DepthOrArraySize == 1
+        && depth.SampleDesc.Count == 1
+        && (image.Width, image.Height) == (depth.Width, depth.Height)
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -231,7 +250,11 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+#ifdef LINEAR_DEPTH
+    float z = d > 0.0 ? min(d, 1000.0) : 1000.0;
+#else
     float z = min(near / max(d, 1e-7), 1000.0);
+#endif
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -511,6 +534,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    linear_miss: Option<[ID3D12PipelineState; 3]>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -519,7 +543,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    linear_depth: bool,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
@@ -539,10 +567,20 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline(&format!("GATHER\n#define GATHER_GROUP_WIDTH {GATHER_GROUP_WIDTH}"), s!("gather"))?;
+    let gather_defines = format!("GATHER\n#define GATHER_GROUP_WIDTH {GATHER_GROUP_WIDTH}");
+    let gather = pipeline(&gather_defines, s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let linear_miss = if linear_depth {
+        Some([
+            pipeline("PLACE\n#define LINEAR_DEPTH", s!("place"))?,
+            pipeline(&format!("{gather_defines}\n#define LINEAR_DEPTH"), s!("gather"))?,
+            pipeline("REFLECT\n#define LINEAR_DEPTH", s!("reflect_light"))?,
+        ])
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -553,6 +591,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        linear_miss,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -562,11 +601,19 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(
+            &host.device,
+            |bytes| host.uav_buffer(bytes),
+            crate::asked_for!("VICTORY_AMBIENT_LINEAR_DEPTH"),
+        )
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
     .as_ref()
+}
+
+pub(crate) fn prepare_auxiliary() -> windows::core::Result<()> {
+    pass().map(|_| ()).ok_or_else(windows::core::Error::empty)
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
@@ -590,6 +637,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    pub(crate) linear_depth: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -687,6 +735,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    let [place, gather, reflect] = if views.linear_depth {
+        let Some([place, gather, reflect]) = &pass.linear_miss else {
+            return false;
+        };
+        [place, gather, reflect]
+    } else {
+        [&pass.place, &pass.gather, &pass.reflect]
+    };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
@@ -738,7 +794,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -767,9 +823,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, "place", 8, 9, 1);
-                run(&pass.gather, "gather", GATHER_GROUPS_X, 45, 1);
-                run(&pass.reflect, "reflect", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(place, "place", 8, 9, 1);
+                run(gather, "gather", GATHER_GROUPS_X, 45, 1);
+                run(reflect, "reflect", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
@@ -812,6 +868,27 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    }
+
+    #[test]
+    fn linear_depth_matches_only_the_recorded_ray_miss_binding() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT};
+        let mut image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 640,
+            Height: 360,
+            DepthOrArraySize: 1,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            ..Default::default()
+        };
+        image.SampleDesc.Count = 1;
+        let depth = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..image };
+        let shader = "06bb6e728c7c99bf";
+        assert!(is_linear_miss_depth(shader, &image, &depth));
+        assert!(!is_linear_miss_depth("other", &image, &depth));
+        assert!(!is_linear_miss_depth(shader, &image, &image));
+        assert!(!is_linear_miss_depth(shader, &image, &D3D12_RESOURCE_DESC { Width: 1280, ..depth }));
+        assert!(!is_linear_miss_depth(shader, &image, &D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..depth }));
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
@@ -866,6 +943,6 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        make(&host.device, |bytes| host.uav_buffer(bytes), true).expect("the passes");
     }
 }

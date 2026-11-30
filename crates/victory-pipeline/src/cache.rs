@@ -13,10 +13,15 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::versioned(converter.id(), converter.version(), input)
+    }
+
+    /// Identifies an output whose producer manages the conversion itself.
+    pub fn versioned(id: &str, version: u32, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -57,11 +62,17 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.publish(&key, &output)
+    }
+
+    /// Atomically publishes a complete output, replacing an unusable entry.
+    pub fn publish(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+        let path = self.path_for(key);
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {

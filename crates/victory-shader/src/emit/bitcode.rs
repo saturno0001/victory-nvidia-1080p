@@ -224,6 +224,7 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    pub(super) volatile_shared_adds: bool,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
 }
@@ -871,7 +872,8 @@ impl Module {
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
-                        w.record(38, &[rel(*p), rel(*v), *op as u64, 0, 6, 1])
+                        let volatile = self.volatile_shared_adds && *op == Rmw::Add;
+                        w.record(38, &[rel(*p), rel(*v), *op as u64, u64::from(volatile), 6, 1])
                     }
                     Op::CmpXchg(p, c, n) => {
                         w.record(46, &[rel(*p), rel(*c), rel(*n), 0, 6, 1, 6, 0]);

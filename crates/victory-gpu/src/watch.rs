@@ -851,6 +851,10 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    if let [page_epoch] = taken {
+        let copied_at = (*page_epoch).max(ranged);
+        return copied_at != 0 && j.written.get(&first).is_none_or(|&write| write <= copied_at);
+    }
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }

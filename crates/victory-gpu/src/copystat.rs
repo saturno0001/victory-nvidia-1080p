@@ -1215,6 +1215,7 @@ pub(crate) fn log(frames: f64) {
         c[C::TexHot as usize],
     );
     tracing::info!(
+        descriptor_draws_dropped_total = crate::draw::DYNAMIC_TABLE_DROPS.load(Relaxed),
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
          refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \

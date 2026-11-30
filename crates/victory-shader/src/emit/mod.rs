@@ -125,7 +125,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_ROOT_SRV_INDEX,
+    USER_ROOT_SRV_INDEX, SLOT_WAVE_SCRATCH, USER_WAVE_SCRATCH_GRID,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -523,6 +523,18 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Translates with the option to spill wave64 emulation state to a scratch
+/// UAV. A shader that uses it requires a per-dispatch buffer and the X and Y
+/// group counts in the two `USER_WAVE_SCRATCH_GRID` words.
+pub fn translate_with_wave_scratch(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_external_wave_scratch(|| translate(container))
+}
+
+/// The caller provides the logical grid and the number of physical workers.
+pub fn translate_with_virtual_wave_groups(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_virtual_wave_groups(|| translate_with_wave_scratch(container))
+}
+
 /// Wraps the four fragments of a split FSPX compute descriptor in ACCC.
 /// The regular parser and translator then see the same packet and code.
 /// The optional inline layout comes from a verified root signature.
@@ -822,6 +834,8 @@ pub fn emit(
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
         // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
+        // The untiled and volume-portal variants also need a single guest wave
+        // across the two halves. Both form wave32 pipelines on the RTX.
         // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
         // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
@@ -837,9 +851,12 @@ pub fn emit(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    | [0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c]
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             )
             || defrag_kernel;
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let wide_on = lower::external_wave_scratch_on()
+            || wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -1193,7 +1210,18 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lower_program = || lower::lower(&parts);
+    // CS_BeginUpdate's returned shared-memory add is rejected by the RTX
+    // driver without volatile. Keep that operation and its ordering intact.
+    const BEGIN_UPDATE: [u8; 16] = [
+        0xc0, 0xc9, 0xe9, 0x66, 0x53, 0xb0, 0xaf, 0xb1, 0x7a, 0xd7, 0x79, 0x73, 0x1d, 0x44, 0x4b, 0xf3,
+    ];
+    let lower_program = || {
+        if native.stage == HwStage::Cs && c.digest == BEGIN_UPDATE {
+            lower::with_volatile_shared_adds(|| lower::lower(&parts))
+        } else {
+            lower::lower(&parts)
+        }
+    };
     let lower_program = || {
         if matches!(native.io, crate::native::StageIo::Ms(_)) && indexed_root_srv_digests().contains(&c.digest) {
             lower::with_indexed_root_srvs(lower_program)

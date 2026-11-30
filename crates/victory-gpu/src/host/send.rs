@@ -81,28 +81,64 @@ struct Pass {
 
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
-        unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
+    PASS.get_or_init(|| make_pass(host, SCATTER, "victory: changed words sent to the card")).as_ref()
+}
+
+const BATCH_COPY: &str = r#"
+#define ROOT "SRV(t0), SRV(t1), UAV(u0)"
+ByteAddressBuffer source : register(t0);
+ByteAddressBuffer chunks : register(t1);
+RWByteAddressBuffer destination : register(u0);
+[RootSignature(ROOT)]
+[numthreads(256, 1, 1)]
+void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    const uint3 tile = chunks.Load3(group.x * 12);
+    const uint at = thread * 16;
+    if (at + 16 <= tile.z) {
+        destination.Store4(tile.y + at, source.Load4(tile.x + at));
+    } else if (at < tile.z) {
+        for (uint r = at; r < tile.z && r < at + 16; r += 4) {
+            destination.Store(tile.y + r, source.Load(tile.x + r));
         }
-    })
-    .as_ref()
+    }
+}
+"#;
+
+fn batch_pass(host: &Host) -> Option<&'static Pass> {
+    if !crate::asked_for!("VICTORY_SEND_BATCHED_RUNS") {
+        return None;
+    }
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| make_pass(host, BATCH_COPY, "victory: changed ranges sent to the card")).as_ref()
+}
+
+fn make_pass(host: &Host, source: &str, label: &str) -> Option<Pass> {
+    let code = compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+    // SAFETY: the code lives through the calls; the root signature is
+    // inside it.
+    unsafe {
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = host
+            .device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        name(&pso, || label.into());
+        Some(Pass { root, pso })
+    }
+}
+
+pub(super) fn prepare_auxiliary(host: &Host) -> windows::core::Result<()> {
+    if crate::asked_for!("VICTORY_SEND_BATCHED_RUNS") {
+        batch_pass(host).ok_or_else(windows::core::Error::empty)?;
+    }
+    Ok(())
 }
 
 /// Memory a submission's sends come from, mapped.
@@ -116,11 +152,63 @@ pub(super) struct Memory {
 unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct Spare {
+    buffers: Vec<Memory>,
+    pressure_limit: Option<u64>,
+}
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+impl Spare {
+    fn limit(&self) -> u64 {
+        kept().min(self.pressure_limit.unwrap_or(u64::MAX))
+    }
+
+    fn give_back(&mut self, memory: Memory) {
+        let limit = self.limit();
+        if memory.size > limit {
+            return;
+        }
+        self.buffers.push(memory);
+        trim_spare(&mut self.buffers, limit);
+    }
+
+    fn apply_pressure(&mut self, headroom: Option<u64>, critical: bool) {
+        const ENTER: u64 = 1024 << 20;
+        const RECOVER: u64 = 1536 << 20;
+        // Keep room for two of the largest regular uploads in the scene captures.
+        const PRESSURE_KEEP: u64 = 64 << 20;
+        let next = match headroom {
+            _ if critical => Some(0),
+            Some(room) if room <= ENTER || (self.pressure_limit.is_some() && room < RECOVER) => Some(PRESSURE_KEEP),
+            Some(_) => None,
+            None => self.pressure_limit,
+        };
+        if next == self.pressure_limit {
+            return;
+        }
+        self.pressure_limit = next;
+        let limit = self.limit();
+        let released = trim_spare(&mut self.buffers, limit);
+        if released != 0 {
+            tracing::info!(limit_bytes = limit, released_bytes = released, critical, "idle submission uploads trimmed");
+        }
+    }
+}
+
+static SPARE: Mutex<Spare> = Mutex::new(Spare { buffers: Vec::new(), pressure_limit: None });
+
+/// The limit for completed uploads kept for reuse (`VICTORY_SEND_SPARE_MB`).
+/// Submissions still on the queue keep their own memory.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let default = if on_card() { 256 } else { 768 };
+        std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|mb| mb.parse::<u64>().ok())
+            .unwrap_or(default)
+            .saturating_mul(1 << 20)
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -138,9 +226,9 @@ fn on_card() -> bool {
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.buffers.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            return Some(spare.buffers.swap_remove(i));
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -152,6 +240,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    ALLOCATED.fetch_add(1, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
@@ -161,12 +250,36 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).give_back(memory);
+}
+
+/// Adjust completed storage to the latest memory sample. Buffers owned by
+/// queued submissions stay with them until completion.
+pub(super) fn sweep_idle() {
+    if own() {
+        let headroom = crate::residency::headroom();
+        let critical = crate::residency::pressured() && crate::residency::critical_commit();
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).apply_pressure(headroom, critical);
     }
+}
+
+fn trim_spare(spare: &mut Vec<Memory>, limit: u64) -> u64 {
+    let total: u64 = spare.iter().map(|m| m.size).sum();
+    let mut bytes = total;
+    if bytes > limit {
+        spare.sort_by_key(|m| m.size);
+        while bytes > limit {
+            bytes -= spare.pop().unwrap().size;
+        }
+    }
+    total - bytes
+}
+
+static ALLOCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn pool_stats() -> (u64, u64, u64) {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    (spare.buffers.iter().map(|m| m.size).sum(), spare.limit(), ALLOCATED.swap(0, Ordering::Relaxed))
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -178,6 +291,34 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    batch: Option<(u64, u32)>,
+}
+
+const COPY_CHUNK_BYTES: usize = 4096;
+const MIN_BATCH_RUNS: usize = 12;
+
+/// Batch only disjoint, whole-word writes with addressable raw buffer offsets.
+/// The dirty ranges are joined before being split into runs and pairs.
+fn batch_groups(runs: &[(usize, u64, usize)]) -> Option<u32> {
+    if runs.len() < MIN_BATCH_RUNS {
+        return None;
+    }
+    let mut groups = 0u32;
+    let mut previous_end = 0;
+    for &(dst, src, len) in runs {
+        if dst < previous_end || len == 0 || ((dst as u64 | src | len as u64) & 3) != 0 {
+            return None;
+        }
+        let end = dst.checked_add(len)?;
+        u32::try_from(end - 1).ok()?;
+        u32::try_from(src.checked_add(len as u64 - 1)?).ok()?;
+        previous_end = end;
+        groups = groups.checked_add(u32::try_from(len.div_ceil(COPY_CHUNK_BYTES)).ok()?)?;
+        if groups > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION {
+            return None;
+        }
+    }
+    Some(groups)
 }
 
 /// Where a submission's bytes are taken to.
@@ -195,18 +336,34 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0;
+        for &(a, b) in ranges {
+            let len = b - a;
+            if short(a, len) {
+                words += len / 4;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs, pairs: (at, words as u32), batch: None });
         at += (words as u64 * 8).next_multiple_of(16);
+    }
+    if batch_pass(host).is_some() {
+        for ((shadow, _), copy) in dirty.iter().zip(&mut copies) {
+            let Some(groups) = batch_groups(&copy.runs) else { continue };
+            // SAFETY: the caller holds the shadow and its live resource.
+            let desc = unsafe { shadow.buffer.GetDesc() };
+            if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                copy.batch = Some((at, groups));
+                at += (u64::from(groups) * 12).next_multiple_of(16);
+            }
+        }
     }
     if at == 0 {
         return None;
@@ -217,10 +374,24 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        if let Some((at, _)) = copy.batch {
+            let mut record = (memory.data + at as usize) as *mut [u32; 3];
+            for &(dst, src, len) in &copy.runs {
+                for offset in (0..len).step_by(COPY_CHUNK_BYTES) {
+                    let bytes = (len - offset).min(COPY_CHUNK_BYTES);
+                    // SAFETY: batch_groups checked offsets and counted one
+                    // record for each chunk. The allocation includes them.
+                    unsafe {
+                        record.write([src as u32 + offset as u32, dst as u32 + offset as u32, bytes as u32]);
+                        record = record.add(1);
+                    }
+                }
+            }
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+            let words: usize = ranges.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
                 work.push((from, ranges, to));
                 to += words * 8;
@@ -230,7 +401,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &(a, b) in ranges.iter().filter(|r| is_short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -272,12 +443,14 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+            if copy.batch.is_none() {
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                }
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            let mut state = (looked(shadow) || (copy.batch.is_none() && !copy.runs.is_empty())).then_some(dest);
+            if copy.pairs.1 > 0 || copy.batch.is_some() {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -296,6 +469,21 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
+            if self.copies.iter().any(|copy| copy.batch.is_some()) {
+                let pass = batch_pass(host).expect("batch pipeline prepared before staging");
+                let buffer = self.memory.buffer.GetGPUVirtualAddress();
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootShaderResourceView(0, buffer);
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+                    if let Some((at, groups)) = copy.batch {
+                        list.SetComputeRootShaderResourceView(1, buffer + at);
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                        list.Dispatch(groups, 1, 1);
+                    }
+                }
+            }
+            // Runs and pairs come from disjoint dirty ranges of each copy.
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
@@ -325,5 +513,142 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_batch_checks_overlaps_alignment_and_dispatch_limits() {
+        let mut runs: Vec<_> = (0..MIN_BATCH_RUNS)
+            .map(|i| (i * 8192, (i * 8192) as u64, 4100))
+            .collect();
+        assert_eq!(batch_groups(&runs), Some(24));
+        assert_eq!(batch_groups(&runs[1..]), None);
+        runs[0].2 = 8196;
+        assert_eq!(batch_groups(&runs), None);
+        runs[0].2 = 4099;
+        assert_eq!(batch_groups(&runs), None);
+        runs[0].2 = 4100;
+        let last = runs.last_mut().unwrap();
+        last.1 = u64::from(u32::MAX) + 1;
+        assert_eq!(batch_groups(&runs), None);
+        let last = runs.last_mut().unwrap();
+        last.1 = 0;
+        last.2 = COPY_CHUNK_BYTES * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION as usize;
+        assert_eq!(batch_groups(&runs), None);
+    }
+
+    #[test]
+    #[ignore = "uses a real D3D12 device and runs with VICTORY_SEND_BATCHED_RUNS=1"]
+    fn copy_batch_sends_exact_bytes_alongside_word_scatter() {
+        const SIZE: usize = 128 * 1024;
+        let host = host().expect("D3D12 device");
+        let (initial, initial_bytes) = host.upload_buffer(SIZE as u64).expect("initial bytes");
+        let mut data: Vec<u8> = (0..SIZE).map(|i| (i.wrapping_mul(11407) ^ (i / 131)) as u8).collect();
+        let mut ranges: Vec<_> = (0..MIN_BATCH_RUNS).map(|i| {
+            let start = i * 8192 + 4;
+            (start, start + 4100 + 4 * (i % 4))
+        }).collect();
+        ranges.push((SIZE - 32, SIZE - 20));
+        let mut expected = vec![0xa7u8; SIZE];
+        for &(lo, hi) in &ranges {
+            expected[lo..hi].copy_from_slice(&data[lo..hi]);
+        }
+        let shadow = Shadow::send_test_copy(host.uav_buffer(SIZE as u64).unwrap(), &mut data);
+        let dirty = [(shadow.clone(), ranges)];
+        let own = take(host, &dirty).expect("upload plan");
+        assert_eq!(own.copies[0].batch.map(|(_, count)| count), Some(24));
+        assert_eq!(own.copies[0].pairs.1, 3);
+        let read_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let mut readback: Option<ID3D12Resource> = None;
+        let list = host.new_list().unwrap();
+        // SAFETY: live resources, an open list and in-bounds transfers.
+        unsafe {
+            std::ptr::write_bytes(initial_bytes, 0xa7, SIZE);
+            let description = D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..shadow.buffer.GetDesc()
+            };
+            host.device.CreateCommittedResource(
+                &read_heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, None,
+                &mut readback,
+            ).unwrap();
+            let back = readback.as_ref().unwrap();
+            list.list.CopyBufferRegion(&shadow.buffer, 0, &initial, 0, SIZE as u64);
+            own.record(host, &list.list, &dirty, |_| true);
+            list.list.ResourceBarrier(&[transition(
+                &shadow.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(back, 0, &shadow.buffer, 0, SIZE as u64);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let back = readback.unwrap();
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the submission is complete, and the read range is the
+        // buffer we allocated above.
+        unsafe {
+            host.device.GetDeviceRemovedReason().unwrap();
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: SIZE }), Some(&mut mapped)).unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), SIZE);
+            let first_difference = bytes.iter().zip(expected).position(|(&a, b)| a != b);
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert_eq!(first_difference, None);
+        }
+    }
+
+    #[test]
+    fn trims_finished_upload_buffers_largest_first() {
+        let Some(host) = crate::host::host() else { return };
+        const MIB: u64 = 1 << 20;
+        let mut spare: Vec<_> = [8, 32, 16, 8]
+            .into_iter()
+            .map(|mb| memory(host, mb * MIB).unwrap())
+            .collect();
+        let in_flight = memory(host, 32 * MIB).unwrap();
+
+        trim_spare(&mut spare, 32 * MIB);
+        assert_eq!(spare.iter().map(|memory| memory.size / MIB).collect::<Vec<_>>(), [8, 8, 16]);
+        trim_spare(&mut spare, 24 * MIB);
+        assert_eq!(spare.iter().map(|memory| memory.size / MIB).collect::<Vec<_>>(), [8, 8]);
+        trim_spare(&mut spare, 0);
+        assert!(spare.is_empty());
+        assert_eq!(in_flight.size, 32 * MIB);
+    }
+
+    #[test]
+    #[ignore = "uses real D3D12 upload buffers"]
+    fn memory_pressure_trims_idle_and_late_returned_uploads() {
+        const MIB: u64 = 1 << 20;
+        assert!(kept() >= 176 * MIB, "run without a low VICTORY_SEND_SPARE_MB");
+        let host = host().expect("D3D12 device");
+        let mut spare = Spare::default();
+        for size in [16, 32, 128] {
+            spare.give_back(memory(host, size * MIB).unwrap());
+        }
+        let in_flight = memory(host, 64 * MIB).unwrap();
+        let gpu_address = unsafe { in_flight.buffer.GetGPUVirtualAddress() };
+        let idle = |pool: &Spare| pool.buffers.iter().map(|buffer| buffer.size / MIB).sum::<u64>();
+
+        spare.apply_pressure(Some(1600 * MIB), false);
+        assert_eq!(idle(&spare), 176);
+        spare.apply_pressure(Some(825 * MIB), false);
+        assert_eq!(idle(&spare), 48, "release the large idle buffer at low headroom");
+        spare.apply_pressure(Some(1200 * MIB), false);
+        assert_eq!(spare.limit(), 64 * MIB, "avoid cycling the limit as pressure fluctuates");
+        assert_eq!(unsafe { in_flight.buffer.GetGPUVirtualAddress() }, gpu_address);
+        spare.give_back(in_flight);
+        assert_eq!(idle(&spare), 48, "also trim a buffer returned after the sweep");
+
+        spare.apply_pressure(Some(825 * MIB), true);
+        assert!(spare.buffers.is_empty());
+        spare.give_back(memory(host, 8 * MIB).unwrap());
+        assert!(spare.buffers.is_empty(), "critical commit keeps no idle upload buffers");
+        spare.apply_pressure(Some(1600 * MIB), false);
+        spare.give_back(memory(host, 128 * MIB).unwrap());
+        assert_eq!(idle(&spare), 128);
     }
 }

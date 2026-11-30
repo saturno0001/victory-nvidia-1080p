@@ -255,14 +255,19 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Whether the pipeline this thread makes has static samplers
-    /// ([`with_static_samplers`]).
-    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The static sampler slots for the pipeline this thread is making.
+    static STATIC_SAMPLERS: std::cell::Cell<SamplerSlots> = const { std::cell::Cell::new(SamplerSlots::None) };
 }
 
-/// The pipelines this thread makes while the guard lives have static
-/// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SamplerSlots {
+    None,
+    Unverified,
+    Primed(blake3::Hash),
+}
+
+/// The driver stores static sampler slots in compiled pipelines. Reuse is
+/// opt-in and requires a complete initial order covering every sampler.
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -279,17 +284,24 @@ thread_local! {
 /// run, the image was smooth). Every loaded pipeline with static samplers
 /// may read through another one's: other filters, address modes, levels
 /// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+/// The library key includes that initial order to keep pipelines made with
+/// different sampler slot assignments away from each other.
+pub(super) fn with_static_samplers(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> StaticSamplers {
+    let slots = if samplers.is_empty() {
+        SamplerSlots::None
+    } else if let Some(order) = static_samplers_kept()
+        .then(|| super::samplers::primed_order(samplers))
+        .flatten()
+    {
+        SamplerSlots::Primed(order)
+    } else {
+        SamplerSlots::Unverified
+    };
+    StaticSamplers(STATIC_SAMPLERS.replace(slots))
 }
 
-/// While it lives, the pipelines this thread makes skip the library if they
-/// have static samplers ([`with_static_samplers`]); the setting before it
-/// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+/// Restores the scope of the previous pipeline when dropped.
+pub(super) struct StaticSamplers(SamplerSlots);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
@@ -297,8 +309,8 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: allow library reuse with the
+/// verified ordering established by `VICTORY_SAMPLER_ORDER=1`.
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -568,11 +580,22 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
+    let slots = STATIC_SAMPLERS.get();
+    let Some(library) = library().filter(|_| slots != SamplerSlots::Unverified) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    let ordered;
+    let name = if let SamplerSlots::Primed(order) = slots {
+        let mut digest = blake3::Hasher::new_derive_key("victory D3D12 pipeline with static samplers v1");
+        digest.update(order.as_bytes());
+        digest.update(name.as_bytes());
+        ordered = digest.finalize().to_hex();
+        &ordered[..32]
+    } else {
+        name
+    };
+    let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
@@ -905,7 +928,7 @@ mod tests {
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(&[D3D12_STATIC_SAMPLER_DESC::default()]);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -917,12 +940,12 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
-                assert!(!STATIC_SAMPLERS.get());
+                let _inner = with_static_samplers(&[]);
+                assert_eq!(STATIC_SAMPLERS.get(), SamplerSlots::None);
             }
-            assert!(STATIC_SAMPLERS.get());
+            assert_eq!(STATIC_SAMPLERS.get(), SamplerSlots::Unverified);
         }
-        assert!(!STATIC_SAMPLERS.get());
+        assert_eq!(STATIC_SAMPLERS.get(), SamplerSlots::None);
     }
 
     #[test]

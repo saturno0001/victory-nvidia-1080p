@@ -33,8 +33,8 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
@@ -43,9 +43,14 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod mesh;
 pub(crate) mod merge;
+pub(crate) mod wave;
 
 const SOURCE: &str = r#"
+#ifdef WAVE_WORKERS
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#else
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#endif
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -56,6 +61,11 @@ cbuffer Record : register(b0) {
     // run is left empty and costs nothing.
     uint has_count;
     uint count_offset;
+#ifdef WAVE_WORKERS
+    uint first_record;
+    uint scratch_step;
+    uint2 scratch_address;
+#endif
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -68,6 +78,60 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
+
+uint3 bounded_groups(uint src_at) {
+    uint3 g = src_args.Load3(src_at);
+    g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+    // x * y fits where it is looked at. Reject a product that would overflow.
+    if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+        g = uint3(0, 0, 0);
+    }
+    return g;
+}
+
+void store_dispatch(uint index, uint src_at, uint dst_at, uint3 groups) {
+#ifdef WAVE_WORKERS
+    // Distinct UAV ranges within a call. The next clamp waits before reusing them.
+    uint logical = groups.x * groups.y * groups.z;
+    uint workers = min(logical, WAVE_WORKERS);
+    uint low = scratch_address.x + index * scratch_step;
+    uint high = scratch_address.y + (low < scratch_address.x ? 1u : 0u);
+    uint record = 16 + index * 36;
+    dst_args.Store4(record, uint4(groups.x, groups.y, logical, workers));
+    dst_args.Store2(record + 16, uint2(low, high));
+    dst_args.Store3(record + 24, uint3(workers, 1, 1));
+#else
+    dst_args.Store3(dst_at, groups);
+    for (uint off = 12; off < stride; off += 4) {
+        dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+    }
+#endif
+}
+
+#ifndef WAVE_WORKERS
+bool charge_dispatch(uint cost) {
+    bool fit = true;
+    if (cost != 0) {
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        [allow_uav_condition]
+        for (;;) {
+            fit = before < BUDGET && cost <= BUDGET - before;
+            if (before >= BUDGET || (!fit && !REST)) break;
+            uint after = fit ? before + cost : BUDGET;
+            uint observed;
+            budget.InterlockedCompareExchange(0, before, after, observed);
+            if (observed == before) break;
+            before = observed;
+        }
+        uint previous;
+        if (!fit) budget.InterlockedAdd(12, 1, previous);
+        if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, previous);
+    }
+    return fit;
+}
+#endif
+
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -85,13 +149,31 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
     if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf.Load(count_offset));
+        uint count = count_buf.Load(count_offset);
+#ifdef WAVE_WORKERS
+        count -= min(count, first_record);
+#endif
+        eff_count = min(eff_count, count);
     }
+#ifdef WAVE_WORKERS
+    if (id.x == 0) dst_args.Store(0, eff_count);
+#endif
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
     uint src_at = args_offset + id.x * stride;
     uint dst_at = id.x * stride;
+#ifndef WAVE_WORKERS
+    if (records == 1 && kind == 2) {
+        // A solitary dispatch needs no shared scan or group-wide barriers.
+        if (active) {
+            uint3 g = bounded_groups(src_at);
+            if (!charge_dispatch(g.x * g.y * g.z * 64u)) g = uint3(0, 0, 0);
+            store_dispatch(0, src_at, dst_at, g);
+        }
+        return;
+    }
+#endif
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -118,15 +200,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
-        uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-        // x * y fits 32 bits where it is looked at; the whole count may not.
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64u;
-        groups = g;
+        groups = bounded_groups(src_at);
+        cost = groups.x * groups.y * groups.z * 64u;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = src_args.Load3(src_at);
@@ -213,6 +288,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool over = fits[gi] == 0;
+#ifndef WAVE_WORKERS
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -221,15 +297,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint off = 8; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
-    } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
-        dst_args.Store3(dst_at, groups);
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
-        }
+        return;
     }
+#endif
+    store_dispatch(id.x, src_at, dst_at, over ? uint3(0, 0, 0) : groups);
 }
 "#;
 
@@ -263,6 +334,15 @@ fn make() -> windows::core::Result<Clamp> {
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
+}
+
+pub(crate) fn prepare_auxiliary(device: &ID3D12Device) -> windows::core::Result<()> {
+    make_for(device)?;
+    make_from(device, batch::SOURCE)?;
+    if crate::asked_for!("VICTORY_MESHLET_WAVE_SCRATCH") {
+        wave::make_clamp(device)?;
+    }
+    Ok(())
 }
 
 /// The most groups in x that an indirect dispatch runs as the title asks:
@@ -313,43 +393,10 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 fn make_from_with_batch(device: &ID3D12Device, source: &str, fast: bool) -> windows::core::Result<Clamp> {
     let batch_fast = u32::from(fast);
     let source = &format!("#define WIDEST {}u\n#define REST {}\n#define BATCH_FAST {batch_fast}\n{source}", widest(amd(device)), rest());
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    let bytes = crate::auxiliary::compile(source, s!("clamp"), s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the bytecode lives through the calls and holds the root signature.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -468,6 +515,21 @@ fn record_clamp_as(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    record_clamp(c, l, (dst, before), budget, (src, src_offset), count, (kind, stride, records), ahead, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+    pack: Option<wave::Pack>,
+) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -511,7 +573,13 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let mut constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset, 0, 0, 0, 0];
+    let words = if let Some(pack) = pack {
+        constants[6..].copy_from_slice(&pack.constants());
+        10
+    } else {
+        6
+    };
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -538,14 +606,14 @@ fn record_clamp_as(
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ),
     ];
-    let skip = usize::from(!waits);
+    let skip = usize::from(!waits && pack.is_none());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, words, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -2115,6 +2183,72 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
     }
 
+    #[test]
+    fn warp_wave_dispatch_preserves_the_grid_and_offset_count() {
+        let Some(mut warp) = WarpHarness::new() else { return };
+        const CONSUMER: &str = r#"
+cbuffer Grid : register(b0) { uint x, y, count, workers; }
+RWByteAddressBuffer exchange : register(u0);
+RWByteAddressBuffer result : register(u1);
+[RootSignature("RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)")]
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_GroupID) {
+    exchange.Store(id.x * 4, x + 100 * y);
+    uint n = 0;
+    for (uint item = id.x; item < count; item += workers) ++n;
+    uint previous;
+    result.InterlockedAdd(0, n, previous);
+    result.InterlockedAdd(4, exchange.Load(id.x * 4), previous);
+}
+"#;
+        let pack = wave::make_clamp(&warp.device).expect("compile the wave dispatch clamp");
+        let consumer = compile_cs(&warp.device, CONSUMER).expect("compile the consumer");
+        let signature = wave::make_signature(&warp.device, &consumer.root, 0, 0, 1)
+            .expect("create the translated command signature");
+        let (source, input, _) = warp.shared_buffer(160);
+        let (counter, count, _) = warp.shared_buffer(64);
+        let (_budget, spent, budget) = warp.shared_buffer(256);
+        let (_output, result, output) = warp.shared_buffer(64);
+        let commands = warp.default_uav(wave::COMMAND_OFFSET + 2 * u64::from(wave::COMMAND_BYTES));
+        let exchange = warp.default_uav(2 * 4096);
+        // SAFETY: every source record and counter is inside its mapped resource.
+        unsafe {
+            count.add(16).cast::<u32>().write(4);
+            std::ptr::write_bytes(spent, 0, 256);
+            std::ptr::write_bytes(result, 0, 64);
+            for (index, grid) in [[3u32, 2, 4], [65, 2, 1], [0, 1, 1], [5, 2, 3], [511, 1, 1]].iter().enumerate() {
+                std::ptr::copy_nonoverlapping(grid.as_ptr(), input.add(32 + 24 * index).cast::<u32>(), 3);
+            }
+        }
+        let mut state = D3D12_RESOURCE_STATE_COMMON;
+        for (first, records) in [(0, 2), (2, 2), (4, 1)] {
+            let layout = wave::Pack {
+                first,
+                scratch_step: 4096,
+                scratch_address: unsafe { exchange.GetGPUVirtualAddress() },
+            };
+            assert!(wave::record(
+                &pack, &warp.list, (&commands, state), budget,
+                (&source, 32 + u64::from(first) * 24), Some((&counter, 16)),
+                (24, records), layout,
+            ));
+            state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            // SAFETY: a live signature, pipeline, and GPU-written records. The clamp
+            // already makes writes from earlier executions visible before recycling.
+            unsafe {
+                warp.list.SetComputeRootSignature(&consumer.root);
+                warp.list.SetPipelineState(&consumer.pso);
+                warp.list.SetComputeRootUnorderedAccessView(2, output);
+                warp.list.ExecuteIndirect(&signature, records, &commands, wave::COMMAND_OFFSET, Some(&commands), 0);
+            }
+        }
+        warp.submit_and_wait();
+        // SAFETY: the GPU has completed all test dispatches.
+        let result = unsafe { std::slice::from_raw_parts(result.cast::<u32>(), 2) };
+        assert_eq!(result, [24 + 130 + 30, 24 * 203 + wave::WORKERS * 265 + 30 * 205]);
+        assert_eq!(unsafe { spent.cast::<u32>().read() }, (24 + 130 + 30) * 64);
+    }
+
     /// WARP D3D12 execution test proving:
     /// (a) `countBuffer` with a small count (`3`) and `4,093` garbage tail slots
     ///     (`max = 4096`) does NOT blow `BUDGET` or zero valid dispatches in
@@ -2627,6 +2761,46 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert_eq!(out[i * 4..i * 4 + 4], [count, count.min(1), 7, 9], "record {i}");
         }
         assert_eq!(left, 50);
+    }
+
+    #[test]
+    fn warp_single_dispatch_respects_budget_and_preserves_payload() {
+        let Some(mut warp) = WarpHarness::new() else { return };
+        const CAP: u32 = 1 << 27;
+        for rest in [false, true] {
+            let source = format!("#undef REST\n#define REST {}\n{SOURCE}", u32::from(rest));
+            let clamp = make_from(&warp.device, &source).expect("single dispatch clamp");
+            let (args, input, _) = warp.shared_buffer(32);
+            let (count, count_ptr, _) = warp.shared_buffer(16);
+            let (_budget, state, budget) = warp.shared_buffer(256);
+            let (result, output, _) = warp.shared_buffer(48);
+            let dst = warp.default_uav(16);
+            // SAFETY: the source, count and budget buffers are mapped and idle.
+            unsafe {
+                std::ptr::copy_nonoverlapping([5u32, 1, 1, 37, 4, 1, 1, 59].as_ptr(), input.cast(), 8);
+                count_ptr.add(4).cast::<u32>().write(0);
+                std::ptr::write_bytes(state, 0, 256);
+                state.cast::<u32>().write(CAP - 256);
+            }
+            for (record, (offset, counter)) in [(0, None), (16, None), (0, Some((&count, 4)))].into_iter().enumerate() {
+                let before = if record == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
+                assert!(record_clamp_as(&clamp, &warp.list, (&dst, before), budget, (&args, offset), counter, (2, 16, 1), false));
+                // SAFETY: the written record is readable and the output has three slots.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&result, (record * 16) as u64, &dst, 0, 16);
+                }
+            }
+            warp.submit_and_wait();
+            let next = if rest { [0, 0, 0, 59] } else { [4, 1, 1, 59] };
+            // SAFETY: fence completion makes the records and budget visible to the CPU.
+            unsafe {
+                let records = std::slice::from_raw_parts(output.cast::<[u32; 4]>(), 3);
+                assert_eq!(records, &[[0, 0, 0, 37], next, next]);
+                assert_eq!(state.cast::<u32>().read(), CAP);
+                assert_eq!(state.cast::<u32>().add(3).read(), 1 + u32::from(rest));
+            }
+        }
     }
 
     /// Draws of 100, 250, 50 and 100 with 300 left of the budget: what is

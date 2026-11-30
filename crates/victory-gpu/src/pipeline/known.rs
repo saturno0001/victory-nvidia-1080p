@@ -564,4 +564,29 @@ mod tests {
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    #[ignore = "requires the meshlet compute fixture and a wave32 hardware adapter"]
+    fn meshlet_wave_exchange_accepts_an_indirect_signature() {
+        use crate::indirect::wave::{Dispatch, Grid};
+        use victory_shader::emit::SLOT_WAVE_SCRATCH;
+
+        let file = std::env::var_os("VICTORY_TEST_FULL_LDS_SHADER").expect("meshlet compute fixture");
+        let bytes = std::fs::read(file).expect("read the meshlet fixture");
+        let host = crate::host::host().expect("wave32 D3D12 device");
+        let shader = crate::pipeline::shader("compute", &bytes);
+        let pipeline = HostPipeline::new(&[shader], None).expect("create the meshlet pipeline");
+        let grid = Grid::for_pipeline(&pipeline).expect("four contiguous grid words");
+        let (_, exchange) = pipeline.stages[0].root_uavs.iter()
+            .find(|&&(slot, _)| slot == SLOT_WAVE_SCRATCH)
+            .copied()
+            .expect("wave exchange root UAV");
+        let list = host.new_list().expect("recording list");
+        let bytes_per_worker = 4 * (1 + 9 * 16);
+        let scratch_stride = (crate::indirect::wave::WORKERS * bytes_per_worker).next_multiple_of(16);
+        let _dispatch = Dispatch::new(&list, &pipeline, grid, exchange, 1, scratch_stride)
+            .expect("compile the GPU clamp, create the signature, reserve command and exchange memory");
+        assert_eq!(host.log_messages(), None, "D3D12 debug errors preparing the meshlet dispatch");
+        eprintln!("meshlet pipeline and indirect command signature accepted on the hardware adapter");
+    }
 }

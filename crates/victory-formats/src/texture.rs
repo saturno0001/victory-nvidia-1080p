@@ -797,16 +797,16 @@ fn copy_runs<const N: usize, const DETILE: bool>(
             copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
         }
     } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
+        let tiled = &src.as_chunks::<N>().0[tiled_row / N..];
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
         for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+            *out = tiled[offset / N];
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
+        let tiled = &mut dst.as_chunks_mut::<N>().0[tiled_row / N..];
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+            tiled[offset / N] = *input;
         }
     }
 }

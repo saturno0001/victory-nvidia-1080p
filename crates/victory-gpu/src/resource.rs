@@ -349,8 +349,8 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// A depth texture with a stencil plane gets a twin for each plane (
 /// the title's tiled lighting writes each pixel's material class into
 /// the depth plane and masks into the stencil plane, then draws each class
-/// with the depth test "equal"): the stencil plane's is copied through a
-/// buffer, the depth plane's is drawn into the plane by a pass of ours
+/// with the depth test "equal"): the stencil plane's is copied, and the
+/// depth plane's is drawn into the plane by a pass of ours
 /// (`HostList::pass_plane`). Unordered access views of a multisampled
 /// texture stay null.
 #[cfg(windows)]
@@ -360,17 +360,20 @@ pub(crate) struct Twin {
     /// Which side lacks what the other was written last, after the lists
     /// submitted so far: bit 0 the depth texture, bit 1 the twin.
     pub(crate) behind: std::sync::atomic::AtomicU32,
-    /// For a depth texture with a stencil plane, `colour` is the twin of
-    /// that plane (8 bits a texel) and this the buffer the two are copied
-    /// through: no colour format shares a family with a depth-stencil
-    /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// The copy path between the stencil plane and its 8-bit colour twin.
+    pub(crate) stencil_copy: Option<StencilCopy>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+}
+
+#[cfg(windows)]
+pub(crate) enum StencilCopy {
+    Direct,
+    Through(windows::Win32::Graphics::Direct3D12::ID3D12Resource),
 }
 
 #[cfg(windows)]
@@ -516,32 +519,54 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
-    // The buffer a stencil plane and its twin are copied through: as big
-    // as the plane's mips and slices laid out for a copy (they follow the
-    // depth plane's in the texture's subresources).
-    let through = if stencil {
+    // A stencil plane can copy directly to or from an equal one-mip,
+    // one-layer R8 twin. For the other shapes use the buffer footprints
+    // of all stencil subresources, which follow the depth subresources.
+    let stencil_copy = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
-        let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-        let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
-        unsafe {
-            host.device.GetCopyableFootprints(
-                &of,
-                planes,
-                planes,
-                0,
-                None,
-                None,
-                None,
-                Some(&mut bytes),
-            );
+        static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let direct = *DIRECT.get_or_init(|| crate::switch::on("VICTORY_STENCIL_DIRECT_COPY"))
+            && WITH_STENCIL.contains(&(of.Format.0 as u32))
+            && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && of.MipLevels == 1
+            && of.DepthOrArraySize == 1
+            && of.SampleDesc.Count == 1
+            // SAFETY: the just-created colour twin is live.
+            && unsafe {
+                let twin = texture.GetDesc();
+                twin.Dimension == of.Dimension
+                    && twin.Width == of.Width
+                    && twin.Height == of.Height
+                    && twin.MipLevels == of.MipLevels
+                    && twin.DepthOrArraySize == of.DepthOrArraySize
+                    && twin.SampleDesc == of.SampleDesc
+                    && twin.Format.0 as u32 == R8_TYPELESS
+            };
+        if direct {
+            Some(StencilCopy::Direct)
+        } else {
+            let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+            let mut bytes = 0;
+            // SAFETY: a plain query; the out pointer is ours.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of,
+                    planes,
+                    planes,
+                    0,
+                    None,
+                    None,
+                    None,
+                    Some(&mut bytes),
+                );
+            }
+            let Some(buffer) = host.uav_buffer(bytes) else {
+                TWINS[1].fetch_add(1, Relaxed);
+                return None;
+            };
+            Some(StencilCopy::Through(buffer))
         }
-        let Some(buffer) = host.uav_buffer(bytes) else {
-            TWINS[1].fetch_add(1, Relaxed);
-            return None;
-        };
-        Some(buffer)
     } else {
         None
     };
@@ -586,7 +611,7 @@ fn twin_texture(
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false)),
         behind: std::sync::atomic::AtomicU32::new(0),
-        through,
+        stencil_copy,
         plane,
     }))
 }
@@ -1507,6 +1532,22 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// of one level and one layer, as at first.
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
+    with_alias(this, |source| source)
+}
+
+/// Pins the existing host allocation while the title resource is still
+/// registered. The caller may keep using that allocation after the title
+/// releases or replaces its resource.
+#[cfg(windows)]
+pub(crate) fn rgb9e5_alias_source(this: This) -> Option<(usize, std::sync::Arc<HostTexture>)> {
+    let (resource, copy) = with_alias(this, |source| {
+        peek_copy(source).map(|copy| (source as usize, copy))
+    }).flatten()?;
+    casts_rgb9e5(&copy.texture).then_some((resource, copy))
+}
+
+#[cfg(windows)]
+fn with_alias<R>(this: This, find: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1567,7 +1608,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    same.then(|| find(other))
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
@@ -1891,7 +1932,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let targets = targets_room_kept();
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept(targets != 0) + targets
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -2037,7 +2079,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
             budget,
             used,
             crate::pool::texture_room(),
-            crate::shadow::card_room_kept(),
+            crate::shadow::card_room_kept(target_reserve != 0),
             target_reserve,
             room_line(budget),
             target_bytes,
@@ -2374,9 +2416,10 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
+            let targets = targets_room_kept();
             let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + crate::shadow::card_room_kept(targets != 0)
+                + targets;
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2820,6 +2863,121 @@ fn host_texture(
     host_texture_as(desc, state, clear, false)
 }
 
+#[cfg(windows)]
+const RGB9E5_CAST: windows::core::GUID =
+    windows::core::GUID::from_u128(0x8378410a_48a1_40c9_a947_0735b7bdbe16);
+
+/// Whether this resource was created with both the integer UAV and the
+/// RGB9E5 SRV formats. The marker belongs to the D3D12 resource itself.
+#[cfg(windows)]
+pub(crate) fn casts_rgb9e5(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> bool {
+    let mut size = 0;
+    // SAFETY: a size query on a live resource, with no output buffer.
+    unsafe { texture.GetPrivateData(&RGB9E5_CAST, &mut size, None) }.is_ok() && size == 1
+}
+
+#[cfg(windows)]
+fn castable_rgb9e5_texture(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    desc: &ResourceDesc,
+    state: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_SAMPLE_DESC,
+    };
+    use windows::core::Interface;
+
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        || desc.format != DXGI_FORMAT_R32_UINT.0 as u32
+        || desc.flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32
+        || desc.sample_count != 1
+        || desc.sample_quality != 0
+        || desc.mip_levels != 1
+        || desc.depth_or_array_size != 1
+        || !casting_support().1
+    {
+        return None;
+    }
+    let layout = match D3D12_RESOURCE_STATES(state as i32) {
+        D3D12_RESOURCE_STATE_COMMON => D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        _ => return None,
+    };
+    let device = device.cast::<ID3D12Device10>().ok()?;
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: desc.width,
+        Height: desc.height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_UINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let formats = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: the descriptions and the format list live through the call.
+    unsafe {
+        device.CreateCommittedResource3(
+            heap,
+            crate::host::not_resident(),
+            &desc,
+            layout,
+            None,
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&formats),
+            &mut resource,
+        )
+    }
+    .ok()?;
+    let resource = resource?;
+    let enabled = 1u8;
+    // SAFETY: a byte copied into private data on this live resource.
+    unsafe {
+        resource.SetPrivateData(&RGB9E5_CAST, 1, Some(std::ptr::from_ref(&enabled).cast()))
+    }
+    .ok()?;
+    Some(resource)
+}
+
+#[cfg(all(windows, test))]
+mod rgb9e5_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "run with VICTORY_ALIAS_CAST_RGB9E5=1 on a device with relaxed format casting"]
+    fn rgb9e5_alias_source_is_marked_only_after_castable_creation() {
+        assert!(casting_support().1, "the test device must support castable formats");
+        let source = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 768,
+            height: 192,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 42,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 4,
+        };
+        let marked = |d: &ResourceDesc, state| {
+            let texture = host_texture(d, state, std::ptr::null()).expect("host texture");
+            casts_rgb9e5(&texture)
+        };
+        assert!(marked(&source, 0), "the common-state atlas must support an RGB9E5 SRV");
+        assert!(marked(&source, 8), "the UAV-state atlas must support an RGB9E5 SRV");
+        assert!(!marked(&source, 0x400), "an atlas created in an unhandled state uses the ordinary allocation");
+        assert!(!marked(&ResourceDesc { flags: 0, ..source }, 0), "an ordinary texture has no alias cast");
+    }
+}
+
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
 #[cfg(windows)]
@@ -2903,6 +3061,7 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    let state = crate::host::legal_for(d.flags, crate::host::texture_state(state));
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -2912,13 +3071,17 @@ fn host_texture_as(
         unsafe {
             host.device.CreateReservedResource(
                 (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
+                D3D12_RESOURCE_STATES(state as i32),
                 None,
                 &mut texture,
             )
         }
+    } else if crate::asked_for!("VICTORY_ALIAS_CAST_RGB9E5")
+        && clear_value.is_none()
+        && let Some(castable) = castable_rgb9e5_texture(&host.device, &heap, &d, state)
+    {
+        texture = Some(castable);
+        Ok(())
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -2927,9 +3090,7 @@ fn host_texture_as(
                 &heap,
                 crate::host::not_resident(),
                 (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
+                D3D12_RESOURCE_STATES(state as i32),
                 // The same layout: format, then color or depth and stencil.
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 &mut texture,
@@ -4471,6 +4632,10 @@ mod tests {
         // R24G8 typeless with depth, R8 typeless with unordered access.
         assert_eq!((d.Format.0, d.Flags.0), (44, 2));
         assert_eq!((t.Format.0, t.Flags.0), (60, 4));
+        if crate::switch::on("VICTORY_STENCIL_DIRECT_COPY") {
+            let twin = super::twin(depth).expect("stencil twin");
+            assert!(matches!(twin.stencil_copy, Some(StencilCopy::Direct)));
+        }
 
         // Four rows of four texels, 256 bytes apart as copies place them.
         let mut pattern = vec![0u8; 1024];

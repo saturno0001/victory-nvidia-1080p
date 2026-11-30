@@ -52,6 +52,14 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Those made so far in this process, for [`know`]'s quick answer.
 static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
 
+/// The sampler slots established before any title or middleware uses the device.
+struct Primed {
+    entries: HashSet<Words>,
+    order: blake3::Hash,
+}
+
+static PRIMED: OnceLock<Primed> = OnceLock::new();
+
 struct Made {
     known: HashSet<Words>,
     /// The root signatures that hold them: kept, so that the driver keeps
@@ -93,9 +101,32 @@ pub(crate) fn order() -> Vec<u8> {
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
-        let made = sync(device, &[]);
+        let made = sync(device, &[], true);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+/// The initial order may identify a cached pipeline only if it already
+/// covered every static sampler in that pipeline's root signature.
+pub(super) fn primed_order(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<blake3::Hash> {
+    let primed = PRIMED.get()?;
+    samplers
+        .iter()
+        .all(|s| {
+            primed.entries.contains(&[
+                s.Filter.0 as u32,
+                s.AddressU.0 as u32,
+                s.AddressV.0 as u32,
+                s.AddressW.0 as u32,
+                s.MipLODBias.to_bits(),
+                s.MaxAnisotropy,
+                s.ComparisonFunc.0 as u32,
+                s.BorderColor.0 as u32,
+                s.MinLOD.to_bits(),
+                s.MaxLOD.to_bits(),
+            ])
+        })
+        .then_some(primed.order)
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -114,7 +145,7 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
             return;
         }
     }
-    sync(&host.device, &words);
+    sync(&host.device, &words, false);
 }
 
 pub(super) fn aniso_point_mip(device: &ID3D12Device) -> bool {
@@ -190,16 +221,19 @@ fn open_alone() -> Option<std::fs::File> {
 /// Makes what the list holds and this process has not made yet, in the
 /// list's order, then `mine` where new (added to the list). How many this
 /// process has made in all.
-fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
+fn sync(device: &ID3D12Device, mine: &[Words], priming: bool) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
-    if let Some(file) = &mut file {
-        let _ = file.read_to_string(&mut listed);
-    }
+    let read = file.as_mut().is_some_and(|file| file.read_to_string(&mut listed).is_ok());
+    let mut verified_order = priming && read && made.known.is_empty();
     let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
+    for row in listed.lines() {
+        let Some(w) = parse(row) else {
+            verified_order = false;
+            continue;
+        };
         if made.known.insert(w) {
             new.push(w);
         }
@@ -215,8 +249,23 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     for w in &new {
         match root_with(device, w) {
             Ok(root) => made.kept.push(root),
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
+            Err(e) => {
+                verified_order = false;
+                tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused");
+            }
         }
+    }
+    if verified_order && !new.is_empty() {
+        let mut digest = blake3::Hasher::new_derive_key("victory D3D12 static sampler order v1");
+        for w in &new {
+            for word in w {
+                digest.update(&word.to_le_bytes());
+            }
+        }
+        let _ = PRIMED.set(Primed {
+            entries: new.iter().copied().collect(),
+            order: digest.finalize(),
+        });
     }
     if let Some(file) = &mut file
         && !added.is_empty()

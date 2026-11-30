@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+mod dynamic;
 pub(crate) mod host;
 
 thread_local! {
@@ -874,23 +875,31 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Updates dynamic constant slots in command order. Holding the registry
+/// read lock keeps the host heaps alive through the whole batch.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
+    slots: impl Iterator<Item = (usize, u32, u64, u32)>,
 ) {
+    let mut slots = slots.peekable();
+    if slots.peek().is_none() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    let mut previous = None;
+    let mut title_heap = None;
+    for (heap, index, gpu, size) in slots {
+        if previous != Some(heap) {
+            previous = Some(heap);
+            title_heap = heaps.iter().find(|&&(_, _, h)| h == heap).map(|&(_, _, h)| {
+                // SAFETY: registered heaps are live while the lock is held.
+                unsafe { &*(h as *const Heap) }
+            });
+        }
+        if let Some(Some(host)) = title_heap.and_then(|h| h.host.get()) {
+            host.constant_at(index, buffer, gpu, size);
+        }
     }
 }
 
@@ -1539,6 +1548,11 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// Resolves a copy of a descriptor record taken by `record_at`.
+pub(crate) fn recorded_view([_, index, generation]: [u32; 3]) -> Option<View> {
+    view_at(index, generation)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

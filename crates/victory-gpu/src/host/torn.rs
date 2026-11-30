@@ -66,6 +66,11 @@ impl Suspects {
             STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// A copy from the flight's own direct list could not straddle a later write.
+    pub(super) fn resolved(&mut self, piece: Piece) {
+        self.0.remove(&piece);
+    }
 }
 
 /// What is landed: its copy, its offsets from and to, and where it comes

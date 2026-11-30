@@ -307,25 +307,34 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
     /// # Safety
     /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
     #[target_feature(enable = "avx2")]
     unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> bool {
-        let mut at = 0;
-        while at < n {
-            let mut any = _mm256_setzero_si256();
-            for k in at..n.min(at + 4) {
-                // SAFETY: block `k`, inside both.
-                let (x, y) = unsafe {
-                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
-                };
-                any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+        let xor_at = |offset| {
+            // SAFETY: each offset is the start of a complete block.
+            unsafe {
+                _mm256_xor_si256(
+                    _mm256_loadu_si256(a.add(offset).cast::<__m256i>()),
+                    _mm256_loadu_si256(b.add(offset).cast::<__m256i>()),
+                )
             }
+        };
+        let full = n / 4 * 128;
+        for at in (0..full).step_by(128) {
+            let low = _mm256_or_si256(xor_at(at), xor_at(at + 32));
+            let high = _mm256_or_si256(xor_at(at + 64), xor_at(at + 96));
+            let any = _mm256_or_si256(low, high);
             if _mm256_testz_si256(any, any) == 0 {
                 return true;
             }
-            at += 4;
+        }
+        for at in (full..n * 32).step_by(32) {
+            let any = xor_at(at);
+            if _mm256_testz_si256(any, any) == 0 {
+                return true;
+            }
         }
         false
     }
@@ -727,6 +736,28 @@ mod tests {
                 b[at] = 8;
                 // SAFETY: as above.
                 assert!(unsafe { differ(a.as_ptr(), b.as_ptr(), len) }, "{len} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn comparisons_stop_at_readable_page_boundaries() {
+        const PAGE: usize = 4096;
+        let (a, b) = (Pages::new(PAGE * 2), Pages::new(PAGE * 2));
+        // SAFETY: only the first page of each allocation is read below.
+        unsafe {
+            assert_ne!(VirtualFree(a.0.add(PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+            assert_ne!(VirtualFree(b.0.add(PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+            std::ptr::write_bytes(a.0, 7, PAGE);
+            std::ptr::write_bytes(b.0, 7, PAGE);
+            for len in [31, 32, 33, 127, 128, 129, 224, 255, 256, 257, PAGE - 1, PAGE] {
+                let (left, right) = (a.0.add(PAGE - len), b.0.add(PAGE - len));
+                assert!(!differ(left, right, len), "{len}");
+                for offset in [0, len / 2, len - 1] {
+                    right.add(offset).write(8);
+                    assert!(differ(left, right, len), "{len} {offset}");
+                    right.add(offset).write(7);
+                }
             }
         }
     }

@@ -322,8 +322,10 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
-pub(crate) fn card_room_kept() -> u64 {
+/// the switch off or without card copies. While a scene loads, keep the
+/// full estimate. After both the targets and the copies settle, keep room
+/// for another large buffer (a 174 MiB copy in the captured boat scene).
+pub(crate) fn card_room_kept(targets_pending: bool) -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
@@ -333,7 +335,41 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let limit = card_limits().1.min(SEEN);
+    static RESERVE: Mutex<CardReserve> = Mutex::new(CardReserve { resident: 0, refused: 0, changed: 0 });
+    let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    reserve.kept(
+        limit,
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+        targets_pending,
+        crate::host::coarse_ms(),
+    )
+}
+
+struct CardReserve {
+    resident: u64,
+    refused: u64,
+    changed: u64,
+}
+
+impl CardReserve {
+    fn kept(&mut self, limit: u64, resident: u64, refused: u64, targets_pending: bool, now: u64) -> u64 {
+        const STEP: u64 = 64 << 20;
+        const SETTLE_MS: u64 = 20_000;
+        const TAIL: u64 = 192 << 20;
+        // A substantial change in either direction can signal a new
+        // allocation burst. Small frees and allocations do not restart it.
+        if resident.abs_diff(self.resident) >= STEP || refused.saturating_sub(self.refused) >= STEP {
+            *self = Self { resident, refused, changed: now };
+        }
+        let full = limit.saturating_sub(resident.saturating_add(refused));
+        if !targets_pending && resident >= limit / 2 && now.saturating_sub(self.changed) >= SETTLE_MS {
+            full.min(TAIL)
+        } else {
+            full
+        }
+    }
 }
 
 /// The copies in the card's memory.
@@ -859,14 +895,15 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -932,7 +969,30 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardReserve, CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+
+    #[test]
+    fn card_reserve_protects_loading_and_releases_unused_room_after_settling() {
+        const MIB: u64 = 1 << 20;
+        let mut reserve = CardReserve { resident: 0, refused: 0, changed: 0 };
+        let mut kept = |resident, refused, pending, now| {
+            reserve.kept(1024 * MIB, resident * MIB, refused * MIB, pending, now) / MIB
+        };
+        assert_eq!(kept(174, 0, false, 0), 850);
+        assert_eq!(kept(174, 0, false, 30_000), 850);
+        assert_eq!(kept(689, 0, true, 31_000), 335);
+        assert_eq!(kept(689, 0, false, 50_999), 335);
+        assert_eq!(kept(689, 0, true, 51_000), 335);
+        assert_eq!(kept(689, 0, false, 51_000), 192);
+        assert_eq!(kept(700, 0, false, 52_000), 192);
+        assert_eq!(kept(700, 0, true, 53_000), 324);
+        assert_eq!(kept(770, 0, false, 54_000), 254);
+        assert_eq!(kept(770, 0, false, 74_000), 192);
+        assert_eq!(kept(690, 0, false, 75_000), 334);
+        assert_eq!(kept(690, 0, false, 95_000), 192);
+        assert_eq!(kept(690, 70, false, 96_000), 264);
+        assert_eq!(kept(690, 200, false, 116_000), 134);
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -1131,6 +1191,17 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
+    outside_in_order(from, to, skip.into_iter(), |a, b| out.push((a, b)));
+    out
+}
+
+/// Emit the unprotected ranges when the exclusions are ordered by start.
+fn outside_in_order(
+    from: usize,
+    to: usize,
+    skip: impl Iterator<Item = (usize, usize)>,
+    mut keep: impl FnMut(usize, usize),
+) {
     let mut at = from;
     for (a, b) in skip {
         if b <= at {
@@ -1140,14 +1211,13 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
             break;
         }
         if a > at {
-            out.push((at, a));
+            keep(at, a);
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        keep(at, to);
     }
-    out
 }
 
 #[cfg(test)]
@@ -4182,30 +4252,39 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        let Some(_bytes) = self.unchanged_bytes(address, len) else {
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        if _bytes != 0 {
+            use crate::copystat::{C, add};
+            add(C::Checked, _bytes as u64);
+            add(C::Unchanged, _bytes as u64);
+        }
+        true
+    }
+
+    /// Bytes proved unchanged by this check. A copy already in place or an
+    /// empty request needs no refresh and has no bytes to count.
+    pub(crate) fn unchanged_bytes(&self, address: usize, len: usize) -> Option<usize> {
         if self.place.is_some() {
-            return true;
+            return Some(0);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return true;
+            return Some(0);
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
+            return None;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
-            return false;
+            return None;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.range_epoch(from, to));
-        #[cfg(feature = "diagnostics")]
-        if same {
-            use crate::copystat::{C, add};
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from) as u64);
-        }
-        same
+        crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.range_epoch(from, to))
+            .then_some(to - from)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4828,6 +4907,13 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
+    /// The upload test supplies a real destination and owns its CPU bytes.
+    pub(crate) fn send_test_copy(buffer: ID3D12Resource, bytes: &mut [u8]) -> Arc<Shadow> {
+        // SAFETY: the live buffer created for this test.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Arc::new(Shadow::new(buffer, bytes.as_mut_ptr(), gpu, 0, bytes.len() as u64))
+    }
+
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
@@ -4903,13 +4989,18 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        // Order and join the protected ranges once. Their ends are then
+        // ordered too, so each piece can start at its first possible overlap.
+        let skip = joined(skip);
+        let mut parts = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            parts.clear();
+            let first = skip.partition_point(|&(_, end)| end <= lo);
+            outside_in_order(lo, hi, skip[first..].iter().copied(), |a, b| parts.push((a - lo, b - lo)));
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.

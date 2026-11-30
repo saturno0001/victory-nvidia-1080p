@@ -521,7 +521,7 @@ pub struct Player {
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
     version_of: Vec<usize>,
-    /// Render target and depth views by what they are of.
+    /// CPU-only render target, depth and UAV clear views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
@@ -685,6 +685,12 @@ impl Player {
         if self.frame.submits.is_empty() {
             bail!("the capture has no submission");
         }
+        let uses_enhanced_barriers = self.commands.iter().flatten().any(|c| {
+            matches!(c, Cmd::GlobalBarriers { groups } if !groups.is_empty())
+        });
+        if uses_enhanced_barriers && !enhanced_barriers_supported(&self.device) {
+            bail!("the capture uses global enhanced barriers and the adapter does not support them");
+        }
         let unknown = self
             .commands
             .iter()
@@ -747,8 +753,14 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Recreate resident resources. The live runtime makes recorded
+        // non-resident allocations resident separately; the replay uploads
+        // their contents as soon as the objects have been created.
+        const DROP: i32 = D3D12_HEAP_FLAG_SHARED.0
+            | D3D12_HEAP_FLAG_ALLOW_DISPLAY.0
+            | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0
+            | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
+            | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -1274,8 +1286,8 @@ impl Player {
                 "{full} versions of descriptor heaps had no room: earlier lists see later views"
             ));
         }
-        // Render target and depth views.
-        let mut views: [HashSet<Slot>; 2] = Default::default();
+        // CPU-only render target, depth and UAV clear views.
+        let mut views: [HashSet<Slot>; 3] = Default::default();
         for c in self.commands.iter().flatten() {
             match c {
                 Cmd::Targets { colors, depth } => {
@@ -1284,6 +1296,11 @@ impl Player {
                 }
                 Cmd::ClearTarget { view, .. } => _ = views[0].insert(*view),
                 Cmd::ClearDepth { view, .. } => _ = views[1].insert(*view),
+                Cmd::ClearUav { view, res, .. }
+                    if view.kind == slot::UAV && view.res == *res && self.objects.contains_key(res) =>
+                {
+                    _ = views[2].insert(*view);
+                }
                 _ => {}
             }
         }
@@ -1294,6 +1311,7 @@ impl Player {
             let kind = [
                 D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                 D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             ][i];
             let d = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
@@ -1307,7 +1325,9 @@ impl Player {
                 let mut at = heap.GetCPUDescriptorHandleForHeapStart();
                 for s in all {
                     let res = self.objects.get(&s.res).map(|o| &o.res);
-                    if i == 0 {
+                    if i == 2 {
+                        self.view(s, at, false);
+                    } else if i == 0 {
                         let d = s
                             .desc
                             .as_ptr()
@@ -1646,6 +1666,7 @@ impl Player {
                 }
                 Cmd::Indirect { args, count, .. } => named.extend([*args, *count]),
                 Cmd::ResolveQuery { dst, .. } => _ = named.insert(*dst),
+                Cmd::ClearUav { res, view, .. } => named.extend([*res, view.counter]),
                 _ => {}
             }
         }
@@ -1715,6 +1736,7 @@ impl Player {
                         Cmd::CopyBuffer { dst, .. }
                         | Cmd::CopyResource { dst, .. }
                         | Cmd::ResolveQuery { dst, .. } => _ = written.insert(*dst),
+                        Cmd::ClearUav { res, .. } => _ = written.insert(*res),
                         Cmd::CopyTexture {
                             dst: Loc::Sub { res, .. } | Loc::Placed { res, .. },
                             ..
@@ -2215,7 +2237,7 @@ impl Player {
             .map(|c| {
                 2 + if o.detailed {
                     c.iter()
-                        .filter(|c| c.works() || matches!(c, Cmd::Barriers { .. }))
+                        .filter(|c| c.works() || c.is_barrier())
                         .count()
                 } else {
                     0
@@ -2336,16 +2358,9 @@ impl Player {
     /// # Safety
     /// An open list.
     unsafe fn wait_for_all(&self, list: &ID3D12GraphicsCommandList) {
-        // SAFETY: the caller's; a feature structure of its size.
+        // SAFETY: the caller's open list.
         unsafe {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            let size = size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32;
-            let known = self
-                .device
-                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size)
-                .is_ok();
-            if known
-                && o.EnhancedBarriersSupported.as_bool()
+            if enhanced_barriers_supported(&self.device)
                 && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>()
             {
                 let all = [D3D12_GLOBAL_BARRIER {
@@ -2500,12 +2515,12 @@ impl Player {
                 // SAFETY: an open list.
                 unsafe { self.wait_for_all(list) };
             }
-            let timed = c.works() || matches!(c, Cmd::Barriers { .. });
+            let timed = c.works() || c.is_barrier();
             if timed && let Some((heap, next)) = &mut stamp {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } => "barriers",
+                    Cmd::Barriers { .. } | Cmd::GlobalBarriers { .. } => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2519,9 +2534,10 @@ impl Player {
                     Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::DispatchMesh { .. } => {
                         "draws"
                     }
-                    Cmd::ClearDepth { .. } | Cmd::ClearTarget { .. } | Cmd::Discard { .. } => {
-                        "clears"
-                    }
+                    Cmd::ClearDepth { .. }
+                    | Cmd::ClearTarget { .. }
+                    | Cmd::ClearUav { .. }
+                    | Cmd::Discard { .. } => "clears",
                     Cmd::Resolve { .. } | Cmd::ResolveRegion { .. } => "resolves",
                     _ => self.copy_kind(c),
                 };
@@ -2732,6 +2748,28 @@ impl Player {
                         all.iter().filter_map(|b| self.barrier(b)).collect();
                     barriers(l, &all);
                 }
+                Cmd::GlobalBarriers { groups } => {
+                    if !groups.is_empty() {
+                        let enhanced = l.cast::<ID3D12GraphicsCommandList7>()
+                            .expect("checked enhanced barrier support");
+                        let all: Vec<Vec<_>> = groups.iter().map(|group| {
+                            group.iter().map(|b| D3D12_GLOBAL_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC(b.sync_before),
+                                SyncAfter: D3D12_BARRIER_SYNC(b.sync_after),
+                                AccessBefore: D3D12_BARRIER_ACCESS(b.access_before),
+                                AccessAfter: D3D12_BARRIER_ACCESS(b.access_after),
+                            }).collect()
+                        }).collect();
+                        let groups: Vec<_> = all.iter().map(|barriers| D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: barriers.len() as u32,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: barriers.as_ptr(),
+                            },
+                        }).collect();
+                        enhanced.Barrier(&groups);
+                    }
+                }
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
@@ -2867,6 +2905,24 @@ impl Player {
                     let rects = (!rects.is_empty()).then_some(&rects[..]);
                     if self.objects.contains_key(&v.res) {
                         l.ClearRenderTargetView(view(v), color, rects);
+                    }
+                }
+                Cmd::ClearUav { heap, slot, view, res: id, float, bits, rects } => {
+                    if let Some(r) = res(*id)
+                        && let Some(&cpu) = self.targets.get(view)
+                        && let Some((versions, step)) = self.descriptors.get(heap)
+                        && let Some(v) = versions.get(version)
+                        && *slot < v.heap.GetDesc().NumDescriptors
+                    {
+                        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: v.gpu + u64::from(*slot) * step,
+                        };
+                        let rects: Vec<RECT> = rects.iter().map(|r| to_rect(*r)).collect();
+                        if *float {
+                            l.ClearUnorderedAccessViewFloat(gpu, cpu, r, &bits.map(f32::from_bits), &rects);
+                        } else {
+                            l.ClearUnorderedAccessViewUint(gpu, cpu, r, bits, &rects);
+                        }
                     }
                 }
                 Cmd::Discard {
@@ -3408,6 +3464,19 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+fn enhanced_barriers_supported(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of the requested type and size.
+    let queried = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    queried.is_ok() && options.EnhancedBarriersSupported.as_bool()
 }
 
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {

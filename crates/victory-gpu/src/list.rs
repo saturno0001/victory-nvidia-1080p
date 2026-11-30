@@ -134,6 +134,22 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    #[cfg(windows)]
+    worker_owned: bool,
+}
+
+#[cfg(windows)]
+impl List {
+    fn take_recording(&mut self) -> Option<crate::host::HostList> {
+        if self.worker_owned {
+            // The worker cannot record on this back again until its next Reset.
+            return self.host.take();
+        }
+        let fresh = fresh_list()?;
+        // A direct title list might be used again before Reset.
+        fresh.leave_open();
+        self.host.replace(fresh)
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -480,8 +496,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// and returns them in the order the queue runs them, as in [`detach`]. A
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -511,19 +526,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.take_recording() else {
             continue;
         };
-        // (Submitted again without a reset: it runs closed, empty.)
+        // A direct title list submitted again without a reset runs empty.
         host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -571,8 +580,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it) and the order they run in. Direct title lists get
+/// a replacement right away; worker lists acquire one at their next reset.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -585,27 +594,15 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
-                continue;
-            };
-            // (Submitted again without a reset: it runs closed, empty.)
-            host.close_if_left_open();
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = list.take_recording() else {
+            continue;
         };
+        host.close_if_left_open();
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         order.push(taken.len());
         taken.push((
             this,
@@ -687,17 +684,32 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
+        let mut list = boxed(kind, pipeline, ListMode::Front);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    object::hand_out(
+        LIST,
+        boxed(kind, pipeline, ListMode::Direct),
+        iid,
+        &LIST_IIDS,
+        out,
+    )
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+enum ListMode {
+    Direct,
+    #[cfg(windows)]
+    Front,
+    #[cfg(windows)]
+    Worker,
+}
+
+fn boxed(kind: u32, pipeline: This, mode: ListMode) -> Box<List> {
+    #[cfg(windows)]
+    let thin = matches!(mode, ListMode::Front);
     #[cfg(not(windows))]
-    let _ = thin;
+    let thin = false;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -718,13 +730,17 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if matches!(mode, ListMode::Direct) {
+            crate::host::host().and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            })
+        } else {
+            None
+        },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -737,9 +753,11 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        worker_owned: matches!(mode, ListMode::Worker),
     });
     #[cfg(not(windows))]
-    let _ = pipeline;
+    let _ = (pipeline, mode);
     list
 }
 
@@ -790,16 +808,24 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
-    {
+    let acquired = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-    }
+        if list.worker_owned && list.host.is_none() {
+            list.host = fresh_list();
+            true
+        } else {
+            false
+        }
+    };
     #[cfg(windows)]
     with_state(this, |host, state| {
-        host.reset();
+        if !acquired {
+            host.reset();
+        }
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);

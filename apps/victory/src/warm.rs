@@ -50,13 +50,23 @@ pub struct Warm {
     /// Verify the key list against the catalog without opening a D3D12 device.
     #[arg(long, requires = "keys", conflicts_with = "these")]
     plan: bool,
+    /// Prepare the runtime's own shaders and pipelines on the local driver.
+    #[arg(long, conflicts_with_all = ["jobs", "limit", "again", "used", "library", "keys", "plan", "these"])]
+    auxiliary: bool,
     /// (What the processes it starts are given.)
     #[arg(long, hide = true)]
     these: Option<String>,
 }
 
 pub fn run(options: Warm) -> Result<()> {
-    let Warm { jobs, limit, again, used, library, keys: keys_path, plan, these } = options;
+    let Warm { jobs, limit, again, used, library, keys: keys_path, plan, auxiliary, these } = options;
+    if auxiliary {
+        let cfg = victory_core::Config::load()?;
+        victory_hle::auxiliary::use_cache(cfg.cache_subdir("auxiliary-shaders")?);
+        let (compiled, reused) = victory_hle::auxiliary::prepare()?;
+        println!("Auxiliary shaders: {compiled} compiled, {reused} loaded from SSD.");
+        return Ok(());
+    }
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these, library);

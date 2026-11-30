@@ -140,6 +140,7 @@ thread_local! {
     static WIDE_LOAD_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FLAT_PAGE_REUSE_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEXED_ROOT_SRV_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VOLATILE_SHARED_ADDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn with_shader_pass<R>(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, f: impl FnOnce() -> R) -> R {
@@ -165,6 +166,10 @@ pub(super) fn with_flat_page_reuse<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn with_indexed_root_srvs<R>(f: impl FnOnce() -> R) -> R {
     with_shader_pass(&INDEXED_ROOT_SRV_SCOPE, f)
+}
+
+pub(super) fn with_volatile_shared_adds<R>(f: impl FnOnce() -> R) -> R {
+    with_shader_pass(&VOLATILE_SHARED_ADDS, f)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -463,6 +468,8 @@ struct Lower<'a> {
     /// exchange dwords ([`Self::exchange_dword`], made in the entry block).
     pair_waves: u32,
     pair_base: Option<V>,
+    external_wave_scratch: Option<ExternalWaveScratch>,
+    virtual_group: Option<VirtualGroup>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1301,6 +1308,38 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTERNAL_WAVE_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VIRTUAL_WAVE_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ExternalWaveScratch {
+    anchor: u32,
+    words: u32,
+    binding: Option<(V, V)>,
+}
+
+struct VirtualGroup {
+    id: [V; 3],
+    finish: usize,
+}
+
+pub(super) fn with_virtual_wave_groups<R>(f: impl FnOnce() -> R) -> R {
+    let was = VIRTUAL_WAVE_GROUPS.replace(true);
+    let result = f();
+    VIRTUAL_WAVE_GROUPS.set(was);
+    result
+}
+
+/// The caller explicitly binds per-dispatch storage for the emitted UAV.
+pub(super) fn with_external_wave_scratch<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXTERNAL_WAVE_SCRATCH.replace(true);
+    let result = f();
+    EXTERNAL_WAVE_SCRATCH.set(was);
+    result
+}
+
+pub(super) fn external_wave_scratch_on() -> bool {
+    EXTERNAL_WAVE_SCRATCH.get()
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
@@ -1709,6 +1748,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.m.volatile_shared_adds = VOLATILE_SHARED_ADDS.get();
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         // The console's early depth test, where it asks for one and the
@@ -1739,6 +1779,7 @@ impl<'a> Lower<'a> {
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
+        let mut external_wave_scratch = None;
         // (and only around the LDS accesses whose order counts)
         let lds_order = if PAIR_MEETINGS.get() { lds_order(p, x.st) } else { LdsOrder::default() };
         if let StageIo::Cs(cs) = x.native.io {
@@ -1886,6 +1927,19 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            if pairs.is_some() && s.lds_dwords > HOST_LDS_DWORDS && external_wave_scratch_on()
+                && cs.lds_bytes() / 4 <= HOST_LDS_DWORDS
+            {
+                let anchor = cs.lds_bytes() / 4;
+                s.lds_dwords = anchor;
+                halves = Some(anchor);
+                pairs = Some(anchor + 1);
+                external_wave_scratch = Some(ExternalWaveScratch {
+                    anchor,
+                    words: 1 + 9 * pair_waves,
+                    binding: None,
+                });
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -2067,6 +2121,8 @@ impl<'a> Lower<'a> {
             lds_unordered: lds_order.unordered.clone(),
             pair_waves,
             pair_base: None,
+            external_wave_scratch,
+            virtual_group: None,
             flat: None,
             no_barrier,
             fence_only,
@@ -2692,6 +2748,12 @@ impl<'a> Lower<'a> {
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
+        if self.external_wave_scratch.is_some() {
+            if counted && VIRTUAL_WAVE_GROUPS.get() {
+                return Err(unsupported(0, "virtual groups in a counted dispatch"));
+            }
+            self.initialize_external_wave_scratch();
+        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -2716,9 +2778,10 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(done, Term::Ret);
             self.s.entry = body;
         }
-        if !counted
-            && self.s.threads.is_some_and(|threads| threads.iter().product::<u32>() == 64)
-            && std::env::var_os("VICTORY_TICKET_LEADER").is_some_and(|value| value == "1")
+        if self.external_wave_scratch.is_some()
+            || (!counted
+                && self.s.threads.is_some_and(|threads| threads.iter().product::<u32>() == 64)
+                && std::env::var_os("VICTORY_TICKET_LEADER").is_some_and(|value| value == "1"))
         {
             // Build the ticket before assigning IR blocks so the join can
             // serve as their entry and dominate all uses of the ticket.
@@ -2995,6 +3058,9 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        if opcode == 94 && let Some(group) = &self.virtual_group {
+            return Val::I32(group.id[usize::from(c)]);
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -4546,6 +4612,152 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn initialize_external_wave_scratch(&mut self) {
+        let scratch = self.external_wave_scratch.as_ref().expect("external scratch");
+        let (anchor, words) = (scratch.anchor, scratch.words);
+        let block = self.s.entry;
+        let i32t = self.s.t.i32;
+        let handle = self.s.root_uav_handle(super::shader::SLOT_WAVE_SCRATCH);
+        let kind = RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID);
+        let columns = self.host_word(kind, 0, 0);
+        let rows = self.host_word(kind, 0, 1);
+        let [x, y, z] = [0, 1, 2].map(|axis| {
+            let axis = self.s.m.i32(axis);
+            self.s.op(block, "groupId.i32", Attr::ReadNone, i32t, 94, &[axis])
+        });
+        let plane = self.s.m.bin(block, Bin::Mul, rows, z);
+        let row = self.s.m.bin(block, Bin::Add, y, plane);
+        let row_start = self.s.m.bin(block, Bin::Mul, columns, row);
+        let group = self.s.m.bin(block, Bin::Add, x, row_start);
+        let stride = self.s.m.i32(words);
+        let first = self.s.m.bin(block, Bin::Mul, group, stride);
+        self.external_wave_scratch.as_mut().unwrap().binding = Some((handle, first));
+
+        if VIRTUAL_WAVE_GROUPS.get() {
+            self.begin_virtual_wave_groups(group, columns, rows);
+        }
+
+        // One lane clears the ticket and one lane per pair clears its counter.
+        // All wait here before allocating logical wave numbers.
+        let block = self.s.entry;
+        let lane = self.s.op(block, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let counters = self.s.m.i32(1 + self.pair_waves);
+        let clear = self.s.m.cmp(block, pred::IULT, lane, counters);
+        let (store, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(block, Term::CondBr(clear, store, join));
+        let anchor = self.s.m.i32(anchor);
+        let dword = self.s.m.bin(store, Bin::Add, anchor, lane);
+        let zero = self.s.m.i32(0);
+        self.wave_scratch_store(store, dword, zero);
+        self.s.m.terminate(store, Term::Br(join));
+        let all_group = self.s.m.i32(11);
+        self.s.op(join, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[all_group]);
+        self.s.entry = join;
+    }
+
+    /// A physical group runs logical groups at a stride of the physical worker count.
+    /// Its scratch address is fixed while the shader sees each logical group's original ID.
+    fn begin_virtual_wave_groups(&mut self, physical: V, columns: V, rows: V) {
+        let entry = self.s.entry;
+        let kind = RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID);
+        let total = self.host_word(kind, 0, 2);
+        let workers = self.host_word(kind, 0, 3);
+
+        let initial = self.s.m.new_block();
+        let body = self.s.m.new_block();
+        let finish = self.s.m.new_block();
+        let recycle = self.s.m.new_block();
+        let done = self.s.m.new_block();
+
+        let zero = self.s.m.i32(0);
+        let mut valid = self.s.m.cmp(entry, pred::IULT, physical, total);
+        for value in [columns, rows, workers] {
+            let nonzero = self.s.m.cmp(entry, pred::NE, value, zero);
+            valid = self.s.m.bin(entry, Bin::And, valid, nonzero);
+        }
+        self.s.m.terminate(entry, Term::CondBr(valid, initial, done));
+        self.s.m.terminate(initial, Term::Br(body));
+
+        let item = self.s.m.phi(body, self.s.t.i32);
+        let x = self.s.m.bin(body, Bin::URem, item, columns);
+        let yz = self.s.m.bin(body, Bin::UDiv, item, columns);
+        let y = self.s.m.bin(body, Bin::URem, yz, rows);
+        let z = self.s.m.bin(body, Bin::UDiv, yz, rows);
+        let dispatch = self.s.m.new_block();
+        self.s.m.terminate(body, Term::Br(dispatch));
+
+        let remaining = self.s.m.bin(finish, Bin::Sub, total, item);
+        let again = self.s.m.cmp(finish, pred::IULT, workers, remaining);
+        let stop = self.s.m.new_block();
+        self.s.m.terminate(finish, Term::CondBr(again, recycle, stop));
+        self.s.m.terminate(stop, Term::Br(done));
+        self.s.m.terminate(done, Term::Ret);
+
+        // Every lane finishes the previous logical group before any lane can reuse its storage.
+        let barrier = self.s.m.i32(11);
+        self.s.op(recycle, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[barrier]);
+        let next = self.s.m.bin(recycle, Bin::Add, item, workers);
+        self.s.m.terminate(recycle, Term::Br(body));
+        self.s.m.set_phi(item, vec![(physical, initial), (next, recycle)]);
+
+        self.virtual_group = Some(VirtualGroup { id: [x, y, z], finish });
+        self.s.entry = dispatch;
+    }
+
+    fn wave_scratch_address(&mut self, block: usize, dword: V) -> Option<(V, V)> {
+        let scratch = self.external_wave_scratch.as_ref()?;
+        let (handle, first) = scratch.binding.expect("external scratch initialized in the entry block");
+        let anchor = self.s.m.i32(scratch.anchor);
+        let local = self.s.m.bin(block, Bin::Sub, dword, anchor);
+        let address = self.s.m.bin(block, Bin::Add, first, local);
+        let shift = self.s.m.i32(2);
+        let byte = self.s.m.bin(block, Bin::Shl, address, shift);
+        Some((handle, byte))
+    }
+
+    fn wave_scratch_store(&mut self, block: usize, dword: V, value: V) {
+        if let Some((handle, byte)) = self.wave_scratch_address(block, dword) {
+            let unused = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            self.s.op(block, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
+                &[handle, byte, unused, value, unused, unused, unused, mask, align]);
+        } else {
+            let lds = self.s.lds();
+            let pointer = self.s.m.element(block, lds, dword);
+            self.s.m.store(block, pointer, value);
+        }
+    }
+
+    fn wave_scratch_load(&mut self, block: usize, dword: V) -> V {
+        if let Some((handle, byte)) = self.wave_scratch_address(block, dword) {
+            let unused = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let raw = self.s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+                &[handle, byte, unused, mask, align]);
+            let word = self.s.m.extract(block, raw, 0);
+            self.s.m.cast(block, Cast::Bitcast, word, self.s.t.i32)
+        } else {
+            let lds = self.s.lds();
+            let pointer = self.s.m.element(block, lds, dword);
+            self.s.m.load(block, pointer)
+        }
+    }
+
+    fn wave_scratch_add(&mut self, block: usize, dword: V, amount: V) -> V {
+        if let Some((handle, byte)) = self.wave_scratch_address(block, dword) {
+            let add = self.s.m.i32(0);
+            let unused = self.s.m.undef(self.s.t.i32);
+            self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78,
+                &[handle, add, byte, unused, unused, amount])
+        } else {
+            let lds = self.s.lds();
+            let pointer = self.s.m.element(block, lds, dword);
+            self.s.m.atomic(block, Rmw::Add, pointer, amount)
+        }
+    }
+
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
@@ -4559,26 +4771,23 @@ impl<'a> Lower<'a> {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let w = self.s.wave_size.unwrap_or(32);
         let group: u32 = self.s.threads.map_or(w, |t| t.iter().product());
-        let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        if let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) {
-            // the console waves' meeting counters too: thread n zeroes counter n (the last one
-            // past them)
-            let waves = cs.threads.iter().product::<u32>() / 64;
-            let i32t = self.s.t.i32;
-            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-            let last = self.s.m.i32(waves - 1);
-            let past = self.s.m.cmp(e, pred::IUGT, flat, last);
-            let n = self.s.m.select(e, past, last, flat);
-            let first = self.s.m.i32(first);
-            let at = self.s.m.bin(e, Bin::Add, first, n);
-            let ptr = self.s.m.element(e, lds, at);
-            self.s.m.store(e, ptr, zero);
+        if self.external_wave_scratch.is_none() {
+            self.wave_scratch_store(e, k, zero);
+            if let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) {
+                // Thread n clears counter n (the last one past them).
+                let waves = cs.threads.iter().product::<u32>() / 64;
+                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let last = self.s.m.i32(waves - 1);
+                let past = self.s.m.cmp(e, pred::IUGT, flat, last);
+                let n = self.s.m.select(e, past, last, flat);
+                let first = self.s.m.i32(first);
+                let at = self.s.m.bin(e, Bin::Add, first, n);
+                self.wave_scratch_store(e, at, zero);
+            }
+            self.group_sync(e);
         }
-        self.group_sync(e);
         let one = self.s.m.i32(1);
         let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
         let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
@@ -4589,14 +4798,13 @@ impl<'a> Lower<'a> {
         let sixteen = self.s.m.i32(16);
         let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
         let take = self.s.m.select(e, full, kw, high);
-        let ptr = self.s.m.element(e, lds, k);
         let (e, old) = if leader_only {
             // Only the first active lane needs the old counter value. The
             // other lanes pick it up at the join, with the whole wave active.
             let assign = self.s.m.new_block();
             let join = self.s.m.new_block();
             self.s.m.terminate(e, Term::CondBr(first, assign, join));
-            let old = self.s.m.atomic(assign, Rmw::Add, ptr, take);
+            let old = self.wave_scratch_add(assign, k, take);
             self.s.m.terminate(assign, Term::Br(join));
             let result = self.s.m.phi(join, i32t);
             self.s.m.set_phi(result, vec![(old, assign), (zero, e)]);
@@ -4604,7 +4812,7 @@ impl<'a> Lower<'a> {
             (join, result)
         } else {
             let add = self.s.m.select(e, first, take, zero);
-            (e, self.s.m.atomic(e, Rmw::Add, ptr, add))
+            (e, self.wave_scratch_add(e, k, add))
         };
         let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         let low_mask = self.s.m.i32(0xffff);
@@ -4709,21 +4917,19 @@ impl<'a> Lower<'a> {
             return;
         }
         let (i1t, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
-        let fence = self.s.m.i32(8);
+        let fence = self.s.m.i32(if self.external_wave_scratch.is_some() { 10 } else { 8 });
         let head = self.cur;
         self.s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         if super::group_sync() == 0 {
             return;
         }
         let index = self.meeting_index();
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(head, lds, index);
         let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
         // (one lane of the host wave counts it in; every lane learns what it found)
         let first = self.s.op(head, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
         self.s.flags |= flags::WAVE_OPS;
         let at = self.begin_guarded(Some(first));
-        let old = self.s.m.atomic(self.cur, Rmw::Add, ptr, one);
+        let old = self.wave_scratch_add(self.cur, index, one);
         let none = self.s.m.undef(i32t);
         let old = self.end_guarded(at, &[(old, none)])[0];
         let c = self.cur;
@@ -4735,7 +4941,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(c, Term::Br(wait));
         let n = self.s.m.phi(wait, i32t);
         self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        let now = self.s.m.load(wait, ptr);
+        let now = self.wave_scratch_load(wait, index);
         let now = self.s.op(wait, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
         let short = self.s.m.bin(wait, Bin::Sub, now, target);
         let early = self.s.m.cmp(wait, pred::SLT, short, zero);
@@ -4775,9 +4981,7 @@ impl<'a> Lower<'a> {
     fn exchange_dword(&mut self) -> V {
         let c = self.cur;
         let counter = self.meeting_index();
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(c, lds, counter);
-        let now = self.s.m.load(c, ptr);
+        let now = self.wave_scratch_load(c, counter);
         let i32t = self.s.t.i32;
         let now = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[now]);
         self.s.flags |= flags::WAVE_OPS;
@@ -4814,13 +5018,16 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(c, Bin::LShr, cl, five);
         let half = self.s.m.bin(c, Bin::Shl, half, one);
         let own = self.s.m.bin(c, Bin::Add, at, half);
-        let lds = self.s.lds();
+        let first = self.external_wave_scratch.is_some().then(|| {
+            self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[])
+        });
+        let guard = self.begin_guarded(first);
         for (w, &x) in mine.iter().enumerate() {
             let k = self.s.m.i32(w as u32);
-            let dword = self.s.m.bin(c, Bin::Add, own, k);
-            let ptr = self.s.m.element(c, lds, dword);
-            self.s.m.store(c, ptr, x);
+            let dword = self.s.m.bin(self.cur, Bin::Add, own, k);
+            self.wave_scratch_store(self.cur, dword, x);
         }
+        self.end_guarded(guard, &[]);
         self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
@@ -4829,8 +5036,7 @@ impl<'a> Lower<'a> {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
                 let hi = self.s.m.bin(c, Bin::Add, lo, two);
-                let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
-                (self.s.m.load(c, p0), self.s.m.load(c, p1))
+                (self.wave_scratch_load(c, lo), self.wave_scratch_load(c, hi))
             })
             .collect()
     }
@@ -9478,14 +9684,11 @@ impl<'a> Lower<'a> {
                     // needs no second meeting before it is written again)
                     let k = if self.pairs.is_some() { self.exchange_dword() } else { self.exchange_pair(slot) };
                     let at = self.begin_guarded(Some(is));
-                    let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    self.wave_scratch_store(self.cur, k, a);
                     self.end_guarded(at, &[]);
                     self.meet();
                     let c2 = self.cur;
-                    let ptr = self.s.m.element(c2, lds, k);
-                    let r = self.s.m.load(c2, ptr);
+                    let r = self.wave_scratch_load(c2, k);
                     if self.pairs.is_none() {
                         self.meet();
                     }
@@ -13290,7 +13493,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                self.group_exit()
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -13360,9 +13563,13 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        self.s.m.terminate(a, self.group_exit());
         self.abort = Some(a);
         a
+    }
+
+    fn group_exit(&self) -> Term {
+        self.virtual_group.as_ref().map_or(Term::Ret, |group| Term::Br(group.finish))
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.

@@ -61,6 +61,8 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Globally coherent scratch for wave64 emulation with a full LDS allocation.
+pub const SLOT_WAVE_SCRATCH: u8 = 251;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -101,6 +103,8 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// Host heap index of the bounded raw SRV for title root parameter `slot`.
 pub const USER_ROOT_SRV_INDEX: u32 = 0x107;
+/// The X and Y dispatch group counts, for linearizing the scratch address.
+pub const USER_WAVE_SCRATCH_GRID: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -418,7 +422,8 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        let coherent = if slot == SLOT_WAVE_SCRATCH { 0x4000 } else { 0 };
+        let h = self.annotate(block, h, 11 | 0x1000 | coherent, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
@@ -686,6 +691,8 @@ impl Shader {
                 let u = self.m.undef(p);
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                let yes = self.m.bool(true);
+                let yes = self.m.md_value(yes);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
@@ -699,7 +706,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(if slot == SLOT_WAVE_SCRATCH { yes } else { no }),
                         Some(no),
                         Some(no),
                         None,

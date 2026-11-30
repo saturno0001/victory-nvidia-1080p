@@ -14,6 +14,34 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+#[test]
+#[ignore = "requires a full-LDS console shader fixture, DXIL validator, and a native wave32 adapter"]
+fn full_lds_compute_translates_with_external_wave_scratch() {
+    let path = std::env::var_os("VICTORY_TEST_FULL_LDS_SHADER").expect("path to the console shader fixture");
+    let bytes = std::fs::read(path).expect("read the shader fixture");
+    lower::set_host_max_wave(32);
+    let mut shader = super::translate_with_wave_scratch(&bytes).expect("translate with external scratch");
+    assert!(shader.root_uavs.contains(&super::shader::SLOT_WAVE_SCRATCH));
+    let grids = shader.user_data.iter()
+        .filter(|word| word.root == RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID))
+        .map(|word| word.dword).collect::<Vec<_>>();
+    assert_eq!(grids, [0, 1]);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("load DXIL validator");
+    validator.validate(&mut shader.dxil).expect("validate external-scratch DXIL");
+    let host = Host::new(false).expect("D3D12 device");
+    let _pipeline = host.compute_pipeline(&shader).expect("create wave32 pipeline");
+    let mut virtual_shader = super::translate_with_virtual_wave_groups(&bytes)
+        .expect("translate with virtual groups");
+    let groups = virtual_shader.user_data.iter()
+        .filter(|word| word.root == RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID))
+        .map(|word| (word.dword, word.index)).collect::<Vec<_>>();
+    let first = groups[0].1;
+    assert_eq!(groups, [0, 1, 2, 3].map(|dword| (dword, first + dword)));
+    validator.validate(&mut virtual_shader.dxil).expect("validate virtual-group DXIL");
+    let _pipeline = host.compute_pipeline(&virtual_shader).expect("create virtual-group pipeline");
+}
+
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.
@@ -897,6 +925,89 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
         assert_eq!(&out[0][..128], &want[..], "s0 = {s0:#x}");
     }
     eprintln!("ran on the hardware device: both console waves' loops, as the console runs them");
+
+    // The same program with the full LDS allocation. Only the two pairs'
+    // exchange storage moves, and their independently advancing loops keep
+    // producing the same output.
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 = (cs.rsrc2 & !(0x1ff << 15)) | (64 << 15);
+    }
+    let (wave, shader) = lower::with_external_wave_scratch(|| {
+        lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide))
+    });
+    assert_eq!(wave, Some(32));
+    assert_eq!(shader.root_uavs, [super::shader::SLOT_WAVE_SCRATCH]);
+    assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty());
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline with external scratch");
+    for s0 in [0u32, 1000, 0xFFFF_FF00] {
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for word in &shader.user_data {
+            ud[word.index as usize] = match (word.root, word.slot, word.dword) {
+                (RootType::Constants, 0, 0) => s0,
+                (RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID), 0, 0 | 1) => 1,
+                _ => 0,
+            };
+        }
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud)), (1, Root::Uav(1 + 9 * 2))],
+            views: &[View::RawUav(128)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).expect("dispatch with external scratch");
+        assert_eq!(&out[0][..128], &console(s0), "external scratch, s0 = {s0:#x}");
+    }
+
+    // Write every logical group's output at a distinct offset, with that group's ID in
+    // the payload. Repeated work or a wrong ID will leave holes or disagree with the CPU.
+    let mut grouped = words[..words.len() - 2].to_vec();
+    grouped.extend([
+        0x931A_821A, // s_mul_i32 s26, s26, 2
+        0x8119_1A19, // s_add_i32 s25, s25, s26
+        0x9319_8319, // s_mul_i32 s25, s25, 3
+        0x8118_1918, // s_add_i32 s24, s24, s25: x + 3 * (y + 2 * z)
+        0x4A04_0418, // v_add_nc_u32 v2, s24, v2
+        0x8F18_8918, // s_lshl_b32 s24, s24, 9: 128 output dwords per logical group
+        0x4A02_0218, // v_add_nc_u32 v1, s24, v1
+    ]);
+    grouped.extend_from_slice(&words[words.len() - 2..]);
+    let mut native = native_of(&grouped, true, 128);
+    let StageIo::Cs(cs) = &mut native.io else { unreachable!() };
+    cs.rsrc2 = (24 << 1) | (7 << 7) | (64 << 15);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("grouped IR");
+    let (wave, mut shader) = lower::with_virtual_wave_groups(|| {
+        lower::with_external_wave_scratch(|| {
+            lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide))
+        })
+    });
+    assert_eq!(wave, Some(32));
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut shader.dxil).expect("validate virtual groups");
+    }
+    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline with virtual groups");
+    let s0 = 0xffff_ff00;
+    let base = console(s0);
+    let want: Vec<_> = (0..24).flat_map(|group| base.map(|value| value.wrapping_add(group))).collect();
+    for groups in [[3, 2, 4], [5, 1, 1]] {
+        let workers = groups.iter().product::<u32>();
+        let mut ud = vec![0u32; shader.user_data_dwords() as usize];
+        for word in &shader.user_data {
+            ud[word.index as usize] = match (word.root, word.slot, word.dword) {
+                (RootType::Constants, 0, 0) => s0,
+                (RootType::Other(super::shader::USER_WAVE_SCRATCH_GRID), 0, dword) => {
+                    [3, 2, 24, workers][dword as usize]
+                },
+                _ => 0,
+            };
+        }
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud)), (1, Root::Uav(workers * (1 + 9 * 2)))],
+            views: &[View::RawUav(128 * 24)],
+            samplers: &[],
+            groups,
+        }).expect("dispatch with virtual groups");
+        assert_eq!(&out[0][..want.len()], want, "physical groups {groups:?}");
+    }
+    eprintln!("ran 24 logical groups with five physical groups on the hardware device");
 }
 
 /// Which LDS accesses need the host waves of their console wave to meet

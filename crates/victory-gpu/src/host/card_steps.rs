@@ -865,14 +865,15 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
-            for op in &ops {
+            let slots = ops.iter().filter_map(|op| {
                 if let To::Slot(heap, index) = &op.to
                     && *index as usize / 4 % parts == part
                 {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    return Some((*heap, *index, gpu + op.at, op.len as u32));
                 }
-            }
+                None
+            });
+            crate::descriptor::constant_slots(&own.between, slots);
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);

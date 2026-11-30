@@ -79,6 +79,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_MESHLET_WAVE_SCRATCH",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -149,7 +150,26 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 
 /// The translated shader and whether this lookup obtained it from disk.
 fn lookup(container: &[u8]) -> Result<(HostShader, bool), String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    const MESHLET_COLLECTOR: [u8; 32] = [
+        0x6b, 0x82, 0xbc, 0x7d, 0x22, 0x01, 0x6c, 0xb5, 0xd2, 0xce, 0x3f, 0xdc, 0xd6, 0x3e, 0xa5, 0xf0,
+        0x86, 0x1c, 0x63, 0xe7, 0xc5, 0x98, 0xe7, 0x86, 0x24, 0x97, 0x32, 0x3e, 0xc4, 0x80, 0xd6, 0xa1,
+    ];
+    const TRIANGLE_COLLECTOR: [u8; 32] = [
+        0x68, 0x32, 0xa9, 0xda, 0x15, 0xc2, 0xe5, 0x84, 0x73, 0x3e, 0xa8, 0xba, 0x77, 0x2f, 0x62, 0xd1,
+        0x9d, 0x61, 0xe6, 0xc1, 0xcc, 0xaf, 0x0d, 0xa3, 0xfc, 0x34, 0xf1, 0xdb, 0x2a, 0x37, 0x9f, 0x0d,
+    ];
+    static SCRATCH: OnceLock<bool> = OnceLock::new();
+    let translate = |c: &[u8]| {
+        let scratch = *SCRATCH.get_or_init(|| {
+            std::env::var_os("VICTORY_MESHLET_WAVE_SCRATCH").is_some_and(|v| v == "1")
+        });
+        let result = if scratch && matches!(*blake3::hash(c).as_bytes(), MESHLET_COLLECTOR | TRIANGLE_COLLECTOR) {
+            victory_shader::emit::translate_with_virtual_wave_groups(c)
+        } else {
+            victory_shader::emit::translate(c)
+        };
+        result.map_err(|e| e.to_string())
+    };
     let (shader, hit) = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container).map(|shader| (shader, false)),

@@ -56,9 +56,7 @@ pub fn no_uav_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
 /// Barriers only: what a list left out still does to the states of
 /// resources.
 pub fn barriers_only(cmds: Vec<Cmd>) -> Vec<Cmd> {
-    cmds.into_iter()
-        .filter(|c| matches!(c, Cmd::Barriers { .. }))
-        .collect()
+    cmds.into_iter().filter(Cmd::is_barrier).collect()
 }
 
 /// Joins the barrier calls with no work between them into one; how many
@@ -87,7 +85,9 @@ pub fn merge_barriers(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
                 }
             }
             c => {
-                if c.works() || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. }) {
+                if c.works() || c.is_barrier()
+                    || matches!(c, Cmd::BeginQuery { .. } | Cmd::EndQuery { .. })
+                {
                     open = None;
                 }
                 out.push(c);
@@ -352,6 +352,11 @@ pub fn batch_clamps(
     use crate::indirect::batch::{JOBS, SLOT, SOURCES, TIMES, job};
     const DISPATCH: u32 = 2;
     let mut done = Batched::default();
+    // A global barrier may synchronize writes to any of the batch's sources.
+    // The batch's dependency tracker only handles legacy barriers.
+    if cmds.iter().any(|c| matches!(c, Cmd::GlobalBarriers { .. })) {
+        return (cmds, done);
+    }
     let scratches: HashSet<u32> = {
         let mut next = 0;
         let found = find_clamps(&cmds, psos, &mut next);

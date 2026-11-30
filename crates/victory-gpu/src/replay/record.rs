@@ -951,6 +951,7 @@ fn device_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12Device_Vtbl.CreateComputePipelineState = create_compute
     );
     set!(t, ID3D12Device_Vtbl.CreateCommandList = create_list);
+    set!(t, ID3D12Device4_Vtbl.CreateCommandList1 = create_closed_list);
     set!(
         t,
         ID3D12Device_Vtbl.CreateDescriptorHeap = create_descriptors
@@ -987,7 +988,6 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
     not_recorded!(t, DEVICE, NAMES:
         ID3D12Device_Vtbl.CreateReservedResource,
         ID3D12Device_Vtbl.OpenSharedHandle,
-        ID3D12Device4_Vtbl.CreateCommandList1,
         ID3D12Device4_Vtbl.CreateCommittedResource1,
         ID3D12Device4_Vtbl.CreateHeap1,
         ID3D12Device4_Vtbl.CreateReservedResource1,
@@ -1166,6 +1166,14 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
     set!(t, ID3D12GraphicsCommandList_Vtbl.ExecuteIndirect = indirect);
     set!(
         t,
+        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint = clear_uav_uint
+    );
+    set!(
+        t,
+        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat = clear_uav_float
+    );
+    set!(
+        t,
         ID3D12GraphicsCommandList1_Vtbl.ResolveSubresourceRegion = resolve_region
     );
     set!(
@@ -1180,6 +1188,10 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
+    set!(
+        t,
+        ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barriers
+    );
     let _ = list_rest(t);
 }
 
@@ -1189,8 +1201,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList_Vtbl.CopyTiles,
         ID3D12GraphicsCommandList_Vtbl.ExecuteBundle,
         ID3D12GraphicsCommandList_Vtbl.SOSetTargets,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat,
         ID3D12GraphicsCommandList_Vtbl.SetPredication,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT64,
@@ -1208,7 +1218,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRateImage,
-        ID3D12GraphicsCommandList7_Vtbl.Barrier,
         ID3D12GraphicsCommandList8_Vtbl.OMSetFrontAndBackStencilRef,
         ID3D12GraphicsCommandList9_Vtbl.RSSetDepthBias,
         ID3D12GraphicsCommandList9_Vtbl.IASetIndexBufferStripCutValue,
@@ -1289,48 +1298,67 @@ unsafe extern "system" fn create_list(
             this, nodes, kind, allocator, pso, iid, out,
         );
         if let Some((r, p)) = made(hr, out) {
-            let state = Arc::new(ListState {
-                kind: kind.0,
-                inner: Mutex::default(),
-            });
-            // Every interface of it we hook, and the one it is submitted as.
-            static ONE: OnceLock<bool> = OnceLock::new();
-            let iids = [
-                ID3D12CommandList::IID,
-                ID3D12GraphicsCommandList1::IID,
-                ID3D12GraphicsCommandList2::IID,
-                ID3D12GraphicsCommandList4::IID,
-                ID3D12GraphicsCommandList6::IID,
-            ];
-            let same = *ONE.get_or_init(|| {
-                iids.iter()
-                    .all(|iid| query(p, iid).is_none_or(|q| q.as_raw() == p))
-            });
-            let mut all = vec![p];
-            if !same {
-                all.extend(
-                    iids.iter()
-                        .filter_map(|iid| query(p, iid))
-                        .map(|q| q.as_raw()),
-                );
-            }
-            {
-                let mut inner = lock(&state.inner);
-                inner.whole =
-                    r.armed.load(Ordering::SeqCst) && kind == D3D12_COMMAND_LIST_TYPE_DIRECT;
-                begin(&mut inner, r, pso);
-            }
-            for q in all {
-                // The state's address is kept for good, as the table is.
-                hook::install(q, Arc::into_raw(state.clone()).cast(), list_table);
-                write(&r.lists).insert(q as usize, state.clone());
-                r.tell_gone(
-                    &*borrow::<ID3D12CommandList>(q),
-                    Gone::List { ptr: q as usize },
-                );
-            }
+            track_list(r, p, kind, Some(pso));
         }
         hr
+    }
+}
+
+unsafe extern "system" fn create_closed_list(
+    this: Ptr,
+    nodes: u32,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    flags: D3D12_COMMAND_LIST_FLAGS,
+    iid: *const GUID,
+    out: Out,
+) -> HRESULT {
+    // SAFETY: the call's original arguments and the newly created list.
+    unsafe {
+        let hr = own!(this, ID3D12Device4_Vtbl.CreateCommandList1)(this, nodes, kind, flags, iid, out);
+        if let Some((r, p)) = made(hr, out) {
+            track_list(r, p, kind, None);
+        }
+        hr
+    }
+}
+
+/// Hooks each interface of a newly created command list, including the one
+/// it is submitted through. A closed list starts recording with its first reset.
+unsafe fn track_list(r: &Recorder, p: Ptr, kind: D3D12_COMMAND_LIST_TYPE, opening: Option<Ptr>) {
+    let state = Arc::new(ListState {
+        kind: kind.0,
+        inner: Mutex::default(),
+    });
+    static ONE: OnceLock<bool> = OnceLock::new();
+    let iids = [
+        ID3D12CommandList::IID,
+        ID3D12GraphicsCommandList1::IID,
+        ID3D12GraphicsCommandList2::IID,
+        ID3D12GraphicsCommandList4::IID,
+        ID3D12GraphicsCommandList6::IID,
+    ];
+    let same = *ONE.get_or_init(|| {
+        iids.iter()
+            .all(|iid| query(p, iid).is_none_or(|q| q.as_raw() == p))
+    });
+    let mut all = vec![p];
+    if !same {
+        all.extend(iids.iter().filter_map(|iid| query(p, iid)).map(|q| q.as_raw()));
+    }
+    if let Some(pso) = opening {
+        let mut inner = lock(&state.inner);
+        inner.whole = r.armed.load(Ordering::SeqCst) && kind == D3D12_COMMAND_LIST_TYPE_DIRECT;
+        begin(&mut inner, r, pso);
+    }
+    for q in all {
+        // SAFETY: a live interface of the new command list. The table keeps
+        // its own reference to the state.
+        unsafe { hook::install(q, Arc::into_raw(state.clone()).cast(), list_table) };
+        write(&r.lists).insert(q as usize, state.clone());
+        r.tell_gone(
+            &*borrow::<ID3D12CommandList>(q),
+            Gone::List { ptr: q as usize },
+        );
     }
 }
 
@@ -2317,6 +2345,42 @@ unsafe extern "system" fn barrier(this: Ptr, n: u32, all: *const D3D12_RESOURCE_
     }
 }
 
+unsafe extern "system" fn enhanced_barriers(this: Ptr, n: u32, groups: *const D3D12_BARRIER_GROUP) {
+    // SAFETY: the caller's groups and their barrier arrays.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, groups);
+        if n == 0 {
+            return;
+        }
+        note(this, |r| {
+            let mut recorded = Vec::new();
+            let mut other = 0;
+            for group in std::slice::from_raw_parts(groups, n as usize) {
+                if group.NumBarriers == 0 {
+                    continue;
+                }
+                if group.Type != D3D12_BARRIER_TYPE_GLOBAL {
+                    other += 1;
+                    continue;
+                }
+                let all = std::slice::from_raw_parts(
+                    group.Anonymous.pGlobalBarriers, group.NumBarriers as usize,
+                );
+                recorded.push(all.iter().map(|b| wire::GlobalBarrier {
+                    sync_before: b.SyncBefore.0,
+                    sync_after: b.SyncAfter.0,
+                    access_before: b.AccessBefore.0,
+                    access_after: b.AccessAfter.0,
+                }).collect());
+            }
+            if other != 0 {
+                r.problem_times("non-global enhanced barrier groups are not recorded", other);
+            }
+            Cmd::GlobalBarriers { groups: recorded }
+        });
+    }
+}
+
 unsafe extern "system" fn set_heaps(this: Ptr, n: u32, all: *const Ptr) {
     // SAFETY: as above.
     unsafe {
@@ -2612,6 +2676,65 @@ unsafe extern "system" fn clear_target(
     }
 }
 
+unsafe extern "system" fn clear_uav_uint(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    value: *const u32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: the caller's arguments, including an array of four values.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint)(
+            this, gpu, cpu, res, value, n, all,
+        );
+        note(this, |r| clear_uav_command(r, gpu, cpu, res, false, value.cast::<[u32; 4]>().read(), rects(n, all)));
+    }
+}
+
+unsafe extern "system" fn clear_uav_float(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    value: *const f32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: the caller's arguments, including an array of four values.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat)(
+            this, gpu, cpu, res, value, n, all,
+        );
+        note(this, |r| {
+            let bits = value.cast::<[f32; 4]>().read().map(f32::to_bits);
+            clear_uav_command(r, gpu, cpu, res, true, bits, rects(n, all))
+        });
+    }
+}
+
+fn clear_uav_command(
+    r: &Recorder,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    float: bool,
+    bits: [u32; 4],
+    rects: Vec<[i32; 4]>,
+) -> Cmd {
+    let (heap, slot) = read(&r.descriptors)
+        .gpu(gpu.ptr)
+        .map_or((NONE, 0), |(h, i)| (h.id, i));
+    let view = r.view(cpu.ptr);
+    let res = r.resource(res);
+    if heap == NONE || view.kind != slot::UAV || view.res != res || res == NONE {
+        r.problem("a UAV clear with an untracked resource or descriptor");
+    }
+    Cmd::ClearUav { heap, slot, view, res, float, bits, rects }
+}
+
 unsafe extern "system" fn discard(this: Ptr, res: Ptr, region: *const D3D12_DISCARD_REGION) {
     // SAFETY: as above.
     unsafe {
@@ -2733,6 +2856,217 @@ const _: () = assert!(ALL == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "starts the process-wide recorder on a Direct3D 12 device"]
+    fn records_and_replays_clears_through_global_barriers() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: an owned output slot and a standalone test device.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        start(Settings { folder: folder.path().into(), at: At::Trigger, frames: 1, always: true }, &device).unwrap();
+        // SAFETY: descriptors and resources created on this device and live through list recording.
+        unsafe {
+            let make_heap = |Flags| -> ID3D12DescriptorHeap {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags,
+                    ..Default::default()
+                }).unwrap()
+            };
+            let cpu_heap = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let shader_heap = make_heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+            let mut cpu = cpu_heap.GetCPUDescriptorHandleForHeapStart();
+            let mut shader_cpu = shader_heap.GetCPUDescriptorHandleForHeapStart();
+            let mut shader_gpu = shader_heap.GetGPUDescriptorHandleForHeapStart();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.SetDescriptorHeaps(&[Some(shader_heap.clone())]);
+            let float = [0.5, 0.25, 0.0, 1.0];
+            let uint = [0x1234_5678, 0, 1, u32::MAX];
+            let mut buffers = Vec::new();
+            for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+                let (res, _) = gpu::buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).unwrap();
+                let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { NumElements: 16, ..Default::default() },
+                    },
+                };
+                device.CreateUnorderedAccessView(&res, None::<&ID3D12Resource>, Some(&d), cpu);
+                device.CreateUnorderedAccessView(&res, None::<&ID3D12Resource>, Some(&d), shader_cpu);
+                if format == DXGI_FORMAT_R32_FLOAT {
+                    list.ClearUnorderedAccessViewFloat(shader_gpu, cpu, &res, &float, &[]);
+                } else {
+                    list.ClearUnorderedAccessViewUint(shader_gpu, cpu, &res, &uint, &[]);
+                }
+                buffers.push(res);
+                cpu.ptr += step;
+                shader_cpu.ptr += step;
+                shader_gpu.ptr += step as u64;
+            }
+            let enhanced: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+            let global = |barrier: &D3D12_GLOBAL_BARRIER| {
+                enhanced.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier },
+                }]);
+            };
+            let before_copy = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            };
+            global(&before_copy);
+            let (copied, _) = gpu::buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 128, D3D12_RESOURCE_FLAG_NONE).unwrap();
+            list.CopyBufferRegion(&copied, 0, &buffers[0], 0, 64);
+            list.CopyBufferRegion(&copied, 64, &buffers[1], 0, 64);
+            let after_copy = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            global(&after_copy);
+            list.Close().unwrap();
+            let recorder = recorder().unwrap();
+            let state = read(&recorder.lists).get(&(list.as_raw() as usize)).cloned().unwrap();
+            let (commands, _) = state.closed().unwrap();
+            let commands = commands.unwrap();
+            let actual = Cmd::all(commands.as_slice()).unwrap();
+            assert_eq!(actual.len(), 7, "descriptor binding, clears, barriers and copies: {actual:?}");
+            for (index, expected) in [(3, before_copy), (6, after_copy)] {
+                assert_eq!(actual[index], Cmd::GlobalBarriers {
+                    groups: vec![vec![wire::GlobalBarrier {
+                        sync_before: expected.SyncBefore.0,
+                        sync_after: expected.SyncAfter.0,
+                        access_before: expected.AccessBefore.0,
+                        access_after: expected.AccessAfter.0,
+                    }]],
+                });
+            }
+            let heap = read(&recorder.descriptors).visible().next().unwrap().clone();
+            let ids: [u32; 2] = std::array::from_fn(|slot| heap.get(slot as u32).res);
+            let copied_id = recorder.resource(copied.as_raw());
+            assert_ne!(copied_id, NONE);
+            for (ordinal, (is_float, expected)) in [(true, float.map(f32::to_bits)), (false, uint)].into_iter().enumerate() {
+                let Cmd::ClearUav { heap: h, slot, view, res, float, bits, rects } = &actual[ordinal + 1] else {
+                    panic!("expected a UAV clear");
+                };
+                assert_eq!((*h, *slot, *res, *float, *bits), (heap.id, ordinal as u32, ids[ordinal], is_float, expected));
+                assert_eq!(*view, heap.get(*slot));
+                assert!(rects.is_empty());
+            }
+
+            let resources = {
+                let all = read(&recorder.resources);
+                ids.into_iter().chain([copied_id]).map(|id| {
+                    let r = &all[&id];
+                    wire::Resource {
+                        id,
+                        place: r.place.clone(),
+                        desc: r.desc.clone(),
+                        made_in: r.made_in,
+                        clear: None,
+                        state: vec![0],
+                        idle: false,
+                        late: false,
+                        name: String::new(),
+                    }
+                }).collect()
+            };
+            let frame = wire::Frame {
+                adapter: "test device".into(),
+                vendor: 0,
+                device: 0,
+                notes: Vec::new(),
+                heaps: Vec::new(),
+                resources,
+                roots: Vec::new(),
+                codes: Vec::new(),
+                pipelines: Vec::new(),
+                signatures: Vec::new(),
+                descriptor_heaps: vec![wire::DescriptorHeap {
+                    id: heap.id,
+                    kind: heap.kind,
+                    count: heap.count,
+                    flags: heap.flags,
+                    runs: (0..2).map(|slot| (slot, 1, heap.get(slot))).collect(),
+                }],
+                query_heaps: Vec::new(),
+                lists: vec![wire::List {
+                    kind: D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+                    commands: wire::Blob(commands.as_slice().to_vec()),
+                }],
+                submits: vec![wire::Submit { frame: 0, lists: vec![0], deltas: Vec::new(), views: Vec::new() }],
+                contents: Vec::new(),
+                presents: Vec::new(),
+            };
+            frame.write(&folder.path().join("frame.bin")).unwrap();
+            for name in ["contents.bin", "deltas.bin", "shaders.bin"] {
+                std::fs::write(folder.path().join(name), []).unwrap();
+            }
+            use super::super::play::{Options, Player};
+            let options = Options { restore: false, loops: 1, ..Default::default() };
+            let _unrecorded = unrecorded();
+            let mut player = Player::load(folder.path(), &options).unwrap();
+            player.run(&options).unwrap();
+            let results = player.contents(copied_id).unwrap().unwrap();
+            assert_eq!(results.len(), 128);
+            for (bytes, expected) in results.chunks_exact(64).zip([float[0].to_bits(), uint[0]]) {
+                assert!(bytes.chunks_exact(4).all(|word| word == expected.to_le_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the process-wide recorder on a Direct3D 12 device"]
+    fn records_a_list_created_closed_after_its_first_reset() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a new test device and an owned output slot.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.expect("test device");
+        let device4: ID3D12Device4 = device.cast().expect("closed command lists available");
+        let folder = std::env::temp_dir().join(format!("victory-closed-list-{}", std::process::id()));
+        start(Settings { folder, at: At::Trigger, frames: 1, always: true }, &device)
+            .expect("start recording");
+        // SAFETY: both objects are direct-list objects on the test device.
+        let (allocator, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) = unsafe {
+            (
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap(),
+                device4.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE).unwrap(),
+            )
+        };
+        let recorder = recorder().unwrap();
+        let state = read(&recorder.lists)
+            .get(&(list.as_raw() as usize))
+            .cloned()
+            .expect("closed list was registered with the recorder");
+        assert!(state.closed().is_none());
+        // SAFETY: a newly created closed list, matching allocator, and one
+        // harmless command recorded between reset and close.
+        unsafe {
+            list.Reset(&allocator, None).unwrap();
+            list.OMSetStencilRef(91);
+            list.Close().unwrap();
+        }
+        let (commands, _) = state.closed().expect("close recorded");
+        let mut expected = Vec::new();
+        Cmd::StencilRef { value: 91 }.put(&mut expected);
+        assert_eq!(commands.expect("recorded from reset").as_slice(), expected.as_slice());
+    }
 
     #[test]
     fn when_to_record() {
