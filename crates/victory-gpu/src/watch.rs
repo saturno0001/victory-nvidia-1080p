@@ -1598,9 +1598,23 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        if blocks.is_empty() {
+            return;
         }
+        for word in blocks.start / 64..blocks.end.div_ceil(64) {
+            let piece = self.0.entry(word / Self::WORDS).or_insert_with(|| Box::new([0; Self::WORDS]));
+            piece[word % Self::WORDS] |= in_word(word * 64, blocks.start, blocks.end);
+        }
+    }
+
+    fn covers(&self, blocks: std::ops::Range<usize>) -> bool {
+        if blocks.is_empty() {
+            return true;
+        }
+        (blocks.start / 64..blocks.end.div_ceil(64)).all(|word| {
+            let wanted = in_word(word * 64, blocks.start, blocks.end);
+            self.word(word) & wanted == wanted
+        })
     }
 
     /// Those of `range`, in order.
@@ -2112,7 +2126,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed("guards: check clean blocks");
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.covers(first..last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -4590,12 +4604,33 @@ mod tests {
                 let a = [0, 63, Blocks::IN_PIECE, 3 * Blocks::IN_PIECE - 70][next(4)] + next(140);
                 let b = a + [next(10), next(300), 2 * Blocks::IN_PIECE + next(100)][next(3)];
                 assert!(set.range(a..b).eq(other.range(a..b).copied()), "{a}..{b}");
+                assert_eq!(set.covers(a..b), other.range(a..b).count() == b - a, "{a}..{b}");
                 assert!(set.range(a..).eq(other.range(a..).copied()) && set.range(..).eq(other.iter().copied()));
                 assert!(set.range(a..=b).eq(other.range(a..=b).copied()));
                 assert_eq!(set.len(), other.len());
             }
         }
         assert_eq!(set.range(5..usize::MAX).next(), other.range(5..).next().copied());
+    }
+
+    #[test]
+    fn bulk_blocks_cover_only_the_inserted_intervals() {
+        let mut set = Blocks::new();
+        let boundary = Blocks::IN_PIECE;
+        let first = boundary - 65;
+        let last = boundary + 67;
+        set.insert_all(first..last);
+        set.insert_all(last..last);
+        assert!(set.range(..).eq(first..last));
+        assert!(set.covers(first..last));
+        assert!(set.covers(last..last));
+        assert!(!set.covers(first - 1..last));
+        assert!(!set.covers(first..last + 1));
+        assert!(set.remove(boundary));
+        assert!(!set.covers(first..last));
+        set.insert_all(boundary - 1..boundary + 2);
+        assert!(set.covers(first..last));
+        assert!(!set.covers(first..3 * boundary));
     }
 
     /// What is known of a block by its bit is so at every view of its page:

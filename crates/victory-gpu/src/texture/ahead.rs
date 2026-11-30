@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,20 +51,52 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
-    /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    callbacks: Callbacks,
 }
 
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
-    pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
-        match then.as_mut() {
-            Some(then) => then.push(Box::new(f)),
-            None => {
-                drop(then);
-                f();
+    /// Calls `f` with whether the copy ran, immediately if already settled.
+    pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
+        self.callbacks.then(f);
+    }
+}
+
+type Callback = Box<dyn FnOnce(bool) + Send>;
+
+enum UploadState {
+    Waiting(Vec<Callback>),
+    Finished(bool),
+}
+
+struct Callbacks(Mutex<UploadState>);
+
+impl Callbacks {
+    fn new() -> Self {
+        Self(Mutex::new(UploadState::Waiting(Vec::new())))
+    }
+
+    fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            UploadState::Waiting(callbacks) => callbacks.push(Box::new(f)),
+            UploadState::Finished(uploaded) => {
+                let uploaded = *uploaded;
+                drop(state);
+                f(uploaded);
             }
+        }
+    }
+
+    fn finish(&self, uploaded: bool) {
+        let callbacks = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let UploadState::Waiting(callbacks) = &mut *state else { return };
+            let callbacks = std::mem::take(callbacks);
+            *state = UploadState::Finished(uploaded);
+            callbacks
+        };
+        for callback in callbacks {
+            callback(uploaded);
         }
     }
 }
@@ -83,6 +115,9 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+/// A worker failed before submission. Use the normal rendering lists for
+/// remaining first uploads instead of retrying a broken copy list.
+static DISABLED: AtomicBool = AtomicBool::new(false);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -94,6 +129,9 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+    if DISABLED.load(Acquire) {
+        return None;
+    }
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -133,7 +171,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), callbacks: Callbacks::new() });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,10 +291,15 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
-            }
-            finish(jobs);
+            let uploaded = !DISABLED.load(Acquire) && match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(error) => {
+                    DISABLED.store(true, Release);
+                    tracing::warn!(%error, "texture upload stopped before submission; retrying in rendering lists");
+                    false
+                }
+            };
+            finish(jobs, uploaded);
         }
     }
 
@@ -274,9 +317,16 @@ impl Worker {
             }
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            // Submitted: we cannot recycle the jobs' resources or retry
+            // on another queue without proving this queue has finished.
+            if let Err(error) = self.queue.Signal(&self.fence, value) {
+                crate::host::fail(format_args!("could not signal the texture upload queue: {error}"));
+            }
+            let waited = self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default());
+            let completed = self.fence.GetCompletedValue();
+            if completed == u64::MAX || completed < value {
+                crate::host::fail(format_args!("texture upload fence did not complete ({completed}, expected {value}): {waited:?}"));
+            }
         }
         Ok(())
     }
@@ -308,16 +358,18 @@ impl Job {
     }
 }
 
-/// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+/// The jobs finished or were rejected before submission.
+fn finish(jobs: Vec<Arc<Job>>, uploaded: bool) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        if uploaded {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held(true);
+        }
+        job.copy.ahead.store(if uploaded { DONE } else { LISTED }, Release);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    for job in &jobs {
+    for job in jobs.iter().filter(|_| uploaded) {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -333,10 +385,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
-        for f in then.into_iter().flatten() {
-            f();
-        }
+    }
+    for job in &jobs {
+        job.callbacks.finish(uploaded);
     }
     // Remove from `ON_THEIR_WAY` only after `job.then` callbacks have queued
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
@@ -349,10 +400,15 @@ fn finish(jobs: Vec<Arc<Job>>) {
     crate::descriptor::host::flip_now();
 }
 
+#[cfg(test)]
+pub(crate) fn fail_before_submission(job: Arc<Job>) {
+    finish(vec![job], false);
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -363,6 +419,18 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_upload_reports_failure_to_callbacks_added_before_and_after() {
+        let callbacks = Callbacks::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        let before = send.clone();
+        callbacks.then(move |uploaded| before.send((1, uploaded)).unwrap());
+        assert!(receive.try_recv().is_err());
+        callbacks.finish(false);
+        callbacks.then(move |uploaded| send.send((2, uploaded)).unwrap());
+        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [(1, false), (2, false)]);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
@@ -390,8 +458,8 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
-        job.then(move || told.send(1).unwrap());
-        same.then(move || also.send(2).unwrap());
+        job.then(move |uploaded| if uploaded { told.send(1).unwrap() });
+        same.then(move |uploaded| if uploaded { also.send(2).unwrap() });
         send(&job);
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
@@ -464,7 +532,7 @@ mod tests {
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();
-        job.then(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        job.then(move |uploaded| flag.store(uploaded, std::sync::atomic::Ordering::Release));
         send(&job);
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");

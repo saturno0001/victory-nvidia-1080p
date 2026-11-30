@@ -279,7 +279,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
+[numthreads(GATHER_GROUP_WIDTH, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
@@ -497,6 +497,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
+// A group fills a 32-lane wave and still tiles the 160 x 90 point grid.
+const GATHER_GROUP_WIDTH: u32 = 16;
+const GATHER_GROUPS_X: u32 = 160 / GATHER_GROUP_WIDTH;
+const _: () = assert!(160 % GATHER_GROUP_WIDTH == 0);
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -535,7 +539,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let gather = pipeline(&format!("GATHER\n#define GATHER_GROUP_WIDTH {GATHER_GROUP_WIDTH}"), s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -756,7 +760,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, "place", 8, 9, 1);
-                    run(&pass.gather, "gather", 20, 45, 1);
+                    run(&pass.gather, "gather", GATHER_GROUPS_X, 45, 1);
                 }
                 run(&pass.raise, "raise", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -764,7 +768,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, "place", 8, 9, 1);
-                run(&pass.gather, "gather", 20, 45, 1);
+                run(&pass.gather, "gather", GATHER_GROUPS_X, 45, 1);
                 run(&pass.reflect, "reflect", views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

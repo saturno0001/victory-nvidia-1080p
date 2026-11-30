@@ -7,10 +7,156 @@ param(
     [ValidateRange(1, 1000)]
     [int]$Fps,
     [switch]$Retomar,
-    [switch]$SomentePreparo
+    [switch]$SomentePreparo,
+    [string]$CacheDir,
+    [switch]$SamplerOrder = $true,
+    [switch]$SomenteCacheDriver = $true
 )
 
 $ErrorActionPreference = 'Stop'
+function Get-Sha256Hex([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $file = [IO.File]::OpenRead($Path)
+        try {
+            [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-', '')
+        } finally {
+            $file.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-SamplerCacheTag([string]$Catalog) {
+    if ($env:VICTORY_SAMPLER_ORDER -ne '1') { return '' }
+    $list = Join-Path $Catalog 'static-samplers.txt'
+    $hash = if ([IO.File]::Exists($list)) { Get-Sha256Hex $list } else { '' }
+    return "|sampler-order=1|$hash"
+}
+
+function Invoke-PipelineLibrary([string]$RunnerPath, [string]$Cache, [string]$Catalog, [string]$Previous) {
+    if (!(Test-Path -LiteralPath (Join-Path $Catalog 'early-pipelines.txt') -PathType Leaf)) {
+        return
+    }
+    $library = Join-Path $Catalog 'host-pipelines.bin'
+    $acceptedPattern = '^[1-9]\d*/\d+ pipelines accepted by the driver in '
+    if ($Previous -match $acceptedPattern -and [IO.File]::Exists($library) -and [IO.FileInfo]::new($library).Length -gt 0) {
+        Write-Host $Previous
+        return $Previous
+    }
+    if (Get-Process -Name 'victory','game_scarlett_master' -ErrorAction SilentlyContinue) {
+        throw 'Feche a outra instancia do VIctory ou aguarde o preparo em andamento.'
+    }
+    $help = & $RunnerPath warm --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $help -notmatch '(?m)^\s*--library\b') {
+        return
+    }
+
+    Write-Host 'Salvando as pipelines de jogo conhecidas na biblioteca local do Direct3D.'
+    $log = Join-Path $Cache 'preparo-biblioteca.log'
+    & $RunnerPath warm --library --used --limit 4096 | Tee-Object -FilePath $log | Out-Host
+    if ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($library) -and [IO.FileInfo]::new($library).Length -gt 0) {
+        $summary = "$(Get-Content -LiteralPath $log -Tail 1)"
+        if ($summary -match $acceptedPattern) { return $summary }
+    }
+    Write-Warning "O cache do driver foi preparado. Confira a biblioteca local em $log"
+}
+
+function Save-PrecompileReceipt([string]$Path, $Receipt) {
+    $temporary = "$Path.tmp"
+    $Receipt | ConvertTo-Json | Set-Content -LiteralPath $temporary -Encoding UTF8
+    if (Test-Path -LiteralPath $Path) {
+        [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+    } else {
+        [IO.File]::Move($temporary, $Path)
+    }
+}
+
+function Invoke-Precompile([string]$RunnerPath, [string]$Game, [string]$Cache, [string]$Build, [switch]$SomenteCacheDriver, [switch]$Required) {
+    $catalog = Join-Path $Cache 'pipelines'
+    $shaderBook = Join-Path $catalog 'known-shaders.bin'
+    $pipelineBook = Join-Path $catalog 'known-pipelines.bin'
+    foreach ($path in $shaderBook, $pipelineBook) {
+        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+            if ($Required) { throw "Catalogo para pre-compilacao ausente ou vazio em $path" }
+            Write-Host 'O VIctory vai registrar os shaders e as pipelines para preparar na proxima abertura.'
+            return
+        }
+    }
+
+    try {
+        $lock = [IO.File]::Open((Join-Path $Cache 'preparo.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch [IO.IOException] {
+        throw 'O preparo deste cache ja esta em execucao.'
+    }
+    try {
+        $drivers = (Get-CimInstance Win32_VideoController | ForEach-Object {
+            "$($_.PNPDeviceID)=$($_.DriverVersion)"
+        } | Sort-Object) -join ';'
+        $gameFile = Get-Item -LiteralPath $Game
+        $key = @($Build, $drivers, $gameFile.FullName, $gameFile.Length, $gameFile.LastWriteTimeUtc.Ticks,
+            $env:VICTORY_EARLY_DEPTH, (Get-Sha256Hex $shaderBook), (Get-Sha256Hex $pipelineBook)) -join '|'
+        $receipt = Join-Path $Cache 'preparo-completo-v1.json'
+        if ($drivers -and (Test-Path -LiteralPath $receipt -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $Cache 'shaders') -PathType Container) -and
+            (Test-Path -LiteralPath (Join-Path $catalog 'warm-done.txt') -PathType Leaf)) {
+            $previous = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($previous.Key -ceq ($key + (Get-SamplerCacheTag $catalog))) {
+                Write-Host 'Pre-compilacao encontrada no SSD.'
+                Write-Host $previous.Shaders
+                Write-Host $previous.Pipelines
+                if (!$SomenteCacheDriver) {
+                    $librarySummary = Invoke-PipelineLibrary $RunnerPath $Cache $catalog $previous.Library
+                    if ($librarySummary -cne $previous.Library) {
+                        $previous.Library = $librarySummary
+                        Save-PrecompileReceipt $receipt $previous
+                    }
+                }
+                return
+            }
+        }
+        if (Get-Process -Name 'victory','game_scarlett_master' -ErrorAction SilentlyContinue) {
+            throw 'Feche a outra instancia do VIctory ou aguarde o preparo em andamento.'
+        }
+
+        Write-Host 'Pre-compilando todos os shaders conhecidos. O jogo abre depois desta etapa e das pipelines.'
+        $shaderLog = Join-Path $Cache 'preparo-shaders.log'
+        & $RunnerPath translate --warm all --jobs 4 $shaderBook | Tee-Object -FilePath $shaderLog | Out-Host
+        if ($LASTEXITCODE) { throw "Falha no preparo de shaders ($LASTEXITCODE)." }
+        $shaderSummary = "$(Get-Content -LiteralPath $shaderLog -Tail 1)"
+        if ($shaderSummary -notmatch '^warm-up\s+all hashes asked, [1-9]\d* found: \d+ translated now, \d+ in the cache already, \d+ do not translate;' -or
+            $shaderSummary -match 'stopped') {
+            throw "Varredura de shaders incompleta. Confira $shaderLog"
+        }
+
+        $preparedKey = $key + (Get-SamplerCacheTag $catalog)
+        Write-Host 'Pre-compilando todas as pipelines do catalogo. O progresso fica salvo para retomar.'
+        $ram = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
+        $jobs = if ($ram -ge 5GB / 1KB -and [Environment]::ProcessorCount -ge 12) { 4 } else { 2 }
+        $pipelineLog = Join-Path $Cache 'preparo-pipelines.log'
+        & $RunnerPath warm --jobs $jobs | Tee-Object -FilePath $pipelineLog | Out-Host
+        if ($LASTEXITCODE) { throw "Falha no preparo de pipelines ($LASTEXITCODE)." }
+        $pipelinePlan = Get-Content -LiteralPath $pipelineLog -TotalCount 1
+        $pipelineSummary = Get-Content -LiteralPath $pipelineLog -Tail 1
+        if ($pipelinePlan -notmatch '^[1-9]\d* pipelines known, \d+ made before \([0-9a-f]+\), \d+ bad; (\d+) to make,') {
+            throw "Catalogo de pipelines ilegivel. Confira $pipelineLog"
+        }
+        $expected = [int]$Matches[1]
+        if ($pipelineSummary -notmatch '^(\d+) made in \d+ s \(\d+ have no host pipeline, (\d+) ended their process\);' -or
+            [int]$Matches[1] + [int]$Matches[2] -ne $expected) {
+            throw "Varredura de pipelines incompleta. Confira $pipelineLog"
+        }
+
+        $librarySummary = if (!$SomenteCacheDriver) { Invoke-PipelineLibrary $RunnerPath $Cache $catalog }
+        Save-PrecompileReceipt $receipt ([ordered]@{
+            Key=$preparedKey; Shaders=$shaderSummary; Pipelines="$pipelinePlan`n$pipelineSummary"; Library=$librarySummary
+        })
+    } finally {
+        $lock.Dispose()
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 foreach ($item in Get-ChildItem Env:VICTORY_*) {
     if ($item.Name -notin 'VICTORY_GAME_DIR','VICTORY_STREAMLINE_DIR') {
@@ -81,6 +227,10 @@ if (-not $Runner) {
     }
 }
 $runnerPath = (Resolve-Path -LiteralPath $Runner).Path
+if ($CacheDir) {
+    if (!(Test-Path -LiteralPath $CacheDir -PathType Container)) { throw "Cache ausente em $CacheDir" }
+    $CacheDir = (Resolve-Path -LiteralPath $CacheDir).Path
+}
 
 if ($Dlss -ne 'off') {
     if (-not $env:VICTORY_STREAMLINE_DIR) {
@@ -219,7 +369,14 @@ foreach ($key in $editable) {
 }
 $env:VICTORY_MENU_FILE = $menuFile
 $env:VICTORY_MENU_PLAY = $PSCommandPath
-$env:VICTORY_MENU_ARGS = "-Retomar -Exe '$($title.Replace("'", "''"))'"
+$env:VICTORY_MENU_ARGS = "-Retomar -Exe '$($title.Replace("'", "''"))' -Runner '$($runnerPath.Replace("'", "''"))'"
+if ($CacheDir) { $env:VICTORY_MENU_ARGS += " -CacheDir '$($CacheDir.Replace("'", "''"))'" }
+if ($SamplerOrder) {
+    $env:VICTORY_SAMPLER_ORDER = '1'
+} else {
+    $env:VICTORY_MENU_ARGS += ' -SamplerOrder:$false'
+}
+if (!$SomenteCacheDriver) { $env:VICTORY_MENU_ARGS += ' -SomenteCacheDriver:$false' }
 $env:VICTORY_MENU_CONSOLE = 'series-s'
 $env:VICTORY_MENU_RES = '1440'
 $env:VICTORY_MENU_FRAMEGEN = '0'
@@ -234,25 +391,12 @@ $env:VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsLimit)
 $env:VICTORY_LOG = 'warn,victory_gpu::frame=info,victory_gpu::streamline=info'
 $env:VICTORY_GAME_DIR = Split-Path -Parent $title
 $env:VICTORY_HOME = $root
-$build = (Get-FileHash -LiteralPath $runnerPath).Hash
-$env:VICTORY_CACHE_DIR = Join-Path $root "cache/$($build.Substring(0,12))"
+$build = Get-Sha256Hex $runnerPath
+$env:VICTORY_CACHE_DIR = if ($CacheDir) { $CacheDir } else { Join-Path $root "cache/$($build.Substring(0,12))" }
 $env:VICTORY_DATA_DIR = Join-Path $root 'data'
-$catalog = Join-Path $env:VICTORY_CACHE_DIR 'pipelines'
-$book = Join-Path $catalog 'known-shaders.bin'
 $cap = if ($fpsLimit -eq 1000) { 'Sem trava de 30 FPS' } else { "Limite de $fpsLimit FPS" }
 Write-Host "Build $($build.Substring(0,12)) | 1920 x 1080 | DLSS $Dlss | $cap"
-$prepared = Join-Path $env:VICTORY_CACHE_DIR "preparo-$Dlss.ok"
-if ((Test-Path -LiteralPath $book) -and !(Test-Path -LiteralPath $prepared)) {
-    Write-Host 'Preparando shaders conhecidos antes de abrir...'
-    & $runnerPath translate --warm "$PSScriptRoot/shaders-observados.txt" --jobs 4 $book
-    if ($LASTEXITCODE) { throw "Falha no preparo de shaders ($LASTEXITCODE)." }
-    if (Test-Path -LiteralPath "$catalog/known-pipelines.bin") {
-        Write-Host 'Preparando um lote de 32 pipelines conhecidas...'
-        & $runnerPath warm --used --limit 32 --jobs 2
-        if ($LASTEXITCODE) { throw "Falha no preparo de pipelines ($LASTEXITCODE)." }
-    }
-    Set-Content -LiteralPath $prepared -Value $build
-}
+Invoke-Precompile $runnerPath $title $env:VICTORY_CACHE_DIR $build -SomenteCacheDriver:$SomenteCacheDriver -Required:$SomentePreparo
 if ($SomentePreparo) { exit 0 }
 & $runnerPath run $title --console series-s --execute
 exit $LASTEXITCODE

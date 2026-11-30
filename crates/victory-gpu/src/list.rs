@@ -280,10 +280,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was returned to the pool.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -324,13 +324,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -357,10 +357,49 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
             idle.1 += bytes;
         }
     }
+}
+
+#[cfg(windows)]
+fn take_cold_idle(idle: &mut (Vec<Idle>, u64), now: u64) -> Vec<Idle> {
+    const COLD_MS: u64 = 10_000;
+    // Preserve a reserve for flights that land in bursts. A hard limit of
+    // 128 caused new list creation and retirement in the same frame.
+    const RESERVE: usize = IDLE_MOST.0 / 2;
+    const PER_SWEEP: usize = 32;
+    let extra = idle.0.len().saturating_sub(RESERVE);
+    let cold = idle.0.partition_point(|list| now.saturating_sub(list.2) >= COLD_MS);
+    let removed: Vec<_> = idle.0.drain(..extra.min(cold).min(PER_SWEEP)).collect();
+    idle.1 -= removed.iter().map(|list| list.1).sum::<u64>();
+    removed
+}
+
+/// Returns cold command lists to the driver under host memory pressure.
+/// Only completed lists in the idle pool can be taken. Their allocators go
+/// through the ordinary retirement queue after the pool lock is released.
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists() {
+    let removed = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        take_cold_idle(&mut idle, crate::host::coarse_ms())
+    };
+    if !removed.is_empty() {
+        tracing::info!(
+            lists = removed.len(),
+            upload_bytes = removed.iter().map(|list| list.1).sum::<u64>(),
+            "retired cold command lists under memory pressure"
+        );
+        crate::host::retire_batch(removed);
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn idle_usage() -> (usize, u64) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len(), idle.1)
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut

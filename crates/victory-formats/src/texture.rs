@@ -708,22 +708,27 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
         if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
+            // Up to the first address bit belonging to Y or Z, consecutive
+            // X bits advance by one element. These low bits repeat within
+            // every aligned run, regardless of the row, depth or mip.
+            let mut columns = 1;
+            while columns < self.block[0]
+                && self.pattern[0][columns as usize] as usize == columns as usize * n
+            {
+                columns *= 2;
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
+            let head = m.tail.map_or(0, |tail| tail.x) % columns;
+            runs.reserve((head + m.width).div_ceil(columns) as usize);
+            let mut x = 0;
+            let mut span = columns - head;
+            while x < m.width {
+                let len = span.min(m.width - x);
+                runs.push((self.column(m, x) as usize, x as usize * n, len as usize * n));
+                x += len;
+                span = columns;
+            }
         }
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.

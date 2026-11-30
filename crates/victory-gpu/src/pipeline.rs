@@ -523,13 +523,17 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
+    static SHOW_KEYS: OnceLock<bool> = OnceLock::new();
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+            .or_else(|| {
+                let show_keys = *SHOW_KEYS.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_MISSES"));
+                make::missing(&p.host, show_keys)
+            })
     };
     if let Some(why) = why {
         note_why(why);
@@ -792,6 +796,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

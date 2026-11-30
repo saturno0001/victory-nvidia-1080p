@@ -194,10 +194,18 @@ static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 /// length): copies and microseconds.
 static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
 
+#[inline]
+fn detail_enabled() -> bool {
+    tracing::enabled!(tracing::Level::INFO)
+}
+
 /// `len` bytes at `src`, memory that is not watched, were copied whole in
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
     add(C::WholeUs, us);
+    if !detail_enabled() {
+        return;
+    }
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -220,6 +228,9 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
+    if !detail_enabled() {
+        return;
+    }
     let us = (ms * 1e3) as u64;
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
@@ -251,6 +262,9 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
     };
     add(n, 1);
     add(t, us);
+    if !detail_enabled() {
+        return;
+    }
     // Every submission is named (some forty a frame): the same lists run
     // every frame, and the eight longest waits of a line were one list
     // eight times.
@@ -290,6 +304,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if !detail_enabled() {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -298,6 +315,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if !detail_enabled() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -306,6 +326,22 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
     e.0 += 1;
     e.1 += len as u64;
     e.2 += us;
+}
+
+#[cfg(test)]
+#[test]
+fn disabled_detail_does_not_collect_copy_ranges() {
+    const KEY: (usize, usize) = (usize::MAX - 63, 32);
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        range(KEY.0, KEY.1, 5, 0);
+        let recorded = RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|ranges| ranges.remove(&KEY));
+        assert!(recorded.is_none(), "a suppressed copy log must not collect ranges");
+        card_waited(5, || panic!("a suppressed wait log must not name its work"));
+    });
 }
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
@@ -854,12 +890,15 @@ fn log_memory() {
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
     let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
+    let (idle_lists, idle_upload) = crate::list::idle_usage();
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
     tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
+        "memory, what holds it: {} host lists alive ({} idle with {:.0} MB of retained upload memory); their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],
+        idle_lists,
+        mb(idle_upload),
         alive[1],
         mb(alive[2]),
         alive[3],

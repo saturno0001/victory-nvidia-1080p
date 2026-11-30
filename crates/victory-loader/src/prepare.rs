@@ -1,6 +1,8 @@
 //! Turns a title's image into something the Windows loader maps but does
 //! not run. Pure byte manipulation, so it is testable on any host.
 
+use std::borrow::Cow;
+
 use victory_pe::layout::{self, dir, dll_flags, file_flags};
 use victory_pe::{ImageInfo, PeError};
 
@@ -42,8 +44,18 @@ impl PreparedImage {
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    prepare_image(Cow::Borrowed(original))
+}
+
+/// Prepares an image using the buffer already read from the file.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    prepare_image(Cow::Owned(original))
+}
+
+fn prepare_image(original: Cow<'_, [u8]>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    let mut bytes = original.into_owned();
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -109,7 +121,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -176,6 +188,17 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_preparation_reuses_the_image_allocation() {
+        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let copied = prepare(&original).unwrap();
+        let allocation = original.as_ptr();
+        let prepared = prepare_owned(original).unwrap();
+        assert_eq!(prepared.bytes.as_ptr(), allocation);
+        assert_eq!(prepared.bytes, copied.bytes);
+        assert_eq!(prepared.original_hash, copied.original_hash);
+    }
 
     #[test]
     fn patches_own_test_binary() {

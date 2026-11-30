@@ -1124,10 +1124,16 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
+    let (shadow, limit) = if !srv && crate::asked_for!("VICTORY_TIGHT_ROOT_CONSTANTS") {
+        match crate::shadow::root_constant(address)? {
+            crate::shadow::RootConstant::Buffer(shadow, bytes) => (shadow, bytes),
+            crate::shadow::RootConstant::Scratch(len) => return list.fill_scratch(address as *const u8, len),
+        }
+    } else {
+        let bytes = if srv { limit } else { crate::shadow::ROOT_CONSTANT_BYTES };
+        (crate::shadow::find(address, 1)?, bytes)
+    };
+    let len = shadow.left(address).min(limit);
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -3428,6 +3434,32 @@ impl State {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 if !has_its_texture {
+                    if !baking
+                        && sync.is_none()
+                        && partly.is_none()
+                        && crate::asked_for!("VICTORY_REUSE_TEXTURES_WHEN_FULL")
+                        && let (Some(handle), Some(view)) = (heap.handle(index), held.as_ref())
+                        && let Some(reused) = timed(2, || host.reuse_uploaded_slot(index, handle, view, heap_recheck()))
+                    {
+                        HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::SAME);
+                        static REUSED: AtomicU64 = AtomicU64::new(0);
+                        let count = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count == 1 || count.is_multiple_of(500) {
+                            tracing::info!(count, "texture slots reused completed uploads at the VRAM limit");
+                        }
+                        let again = rest(2, || {
+                            if heap_recheck() {
+                                let (at, len) = reused.span;
+                                let print = reused.fingerprint.unwrap_or_else(|| crate::texture::fingerprint(at, len));
+                                Told::Recheck(frame + again_in, reused.span, print, 0, frame)
+                            } else {
+                                Told::Done(None)
+                            }
+                        });
+                        tells.tell(index, write, again);
+                        continue;
+                    }
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3583,8 +3615,8 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                    if let (Some(handle), Some(view)) = (heap.handle(index), view.as_ref()) {
+                        host.texture_slot_show_ahead(job, index, handle, view);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);

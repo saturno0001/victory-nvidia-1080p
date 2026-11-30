@@ -577,14 +577,14 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false))
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, false)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
@@ -1265,10 +1265,19 @@ pub(crate) struct HostTexture {
     flags: u32,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// The source bytes of the last upload. A normal render list can note its
+/// upload before the GPU runs it; the dedicated copy queue notes it after
+/// its fence has completed.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+#[derive(Clone, Copy)]
+pub(crate) struct HeldTexture {
+    pub(crate) first: u32,
+    pub(crate) digest: crate::texture::Digest,
+    pub(crate) confirmed: bool,
+}
+
+#[cfg(windows)]
+pub(crate) type Holds = std::sync::Mutex<Option<HeldTexture>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1794,9 +1803,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             );
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let filled = fills(&r.desc);
         let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+            Some(tiled) => HostTexture::new_tiled(texture, state, tiled, filled),
+            None => HostTexture::new(texture, state, filled),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1804,11 +1814,6 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
-        }
-        host.filled = fills(&r.desc);
-        if host.filled {
-            KINDS[0].fetch_add(1, Relaxed);
-            KINDS[1].fetch_add(host.bytes, Relaxed);
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -1922,7 +1927,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    target_room().1
+}
+
+#[cfg(windows)]
+fn target_room() -> (u64, u64) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1937,18 +1946,50 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(20_000)
     });
-    // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    // The targets' bytes at their last change of 64 MiB or more, and when
-    // they last grew by that much.
-    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = targets_seen(last, since, targets, now);
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    TARGET_MEMORY.sample(most, settle, crate::host::now_ms)
 }
+
+/// Bytes of the live host-written textures, with the growth history used
+/// by the VRAM reserve. Subtracting independently changing totals could
+/// count a texture the title fills as a new target and restart settling.
+#[cfg(any(windows, test))]
+struct TargetMemory {
+    bytes: std::sync::atomic::AtomicU64,
+    growth: std::sync::Mutex<(u64, u64)>,
+}
+
+#[cfg(any(windows, test))]
+impl TargetMemory {
+    const fn new() -> Self {
+        Self {
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            growth: std::sync::Mutex::new((0, 0)),
+        }
+    }
+
+    fn add(&self, bytes: u64, filled: bool) {
+        if !filled && bytes != 0 {
+            self.bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn remove(&self, bytes: u64, filled: bool) {
+        if !filled && bytes != 0 {
+            self.bytes.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn sample(&self, most: u64, settle: u64, clock: impl FnOnce() -> u64) -> (u64, u64) {
+        let mut growth = self.growth.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let now = clock();
+        *growth = targets_seen(growth.0, growth.1, targets, now);
+        (targets, targets_kept(most, targets, now.saturating_sub(growth.1), settle))
+    }
+}
+
+#[cfg(windows)]
+static TARGET_MEMORY: TargetMemory = TargetMemory::new();
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
 /// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
@@ -1980,23 +2021,26 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
+/// of title buffers and for render targets, the line, and bytes already
+/// held by live host-written textures. `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;
+    let (target_bytes, target_reserve) = target_room();
     Some(
         [
             budget,
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            target_reserve,
             room_line(budget),
+            target_bytes,
         ]
         .map(|bytes| bytes >> 20),
     )
@@ -2065,17 +2109,11 @@ fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
-/// For the card accounting line ([`card_accounting`]): the title texture
-/// made for a view of memory at `address` with the resource description
-/// `desc`, if there is one ([`texture_at`] makes it; this does not).
+/// The texture already registered for this exact address and description.
 #[cfg(windows)]
 pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Without the filler words and with them: whichever `texture_at` keeps.
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    map.get(&(address, placed_texture_key(desc))).map(|&r| r as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2386,6 +2424,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut retired = Vec::new();
     let began = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let mut empty_locks = 0;
@@ -2405,7 +2444,7 @@ pub(crate) fn let_go_idle() {
         }
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !aged(used) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !aged(used) {
             continue;
         }
         let gone = {
@@ -2418,6 +2457,9 @@ pub(crate) fn let_go_idle() {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    // Most stale copies still have a list or a slot. Only
+                    // would-be evictions need the shared write history.
+                    && !crate::texture::host_wrote(at)
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2439,9 +2481,13 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            retired.push(host);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let tracked = all.len();
+    drop(all);
+    crate::host::retire_batch(retired);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2449,7 +2495,7 @@ pub(crate) fn let_go_idle() {
     if crate::switch::on("VICTORY_TRACE_TEXTURE_SWEEP") {
         tracing::info!(
             fast,
-            tracked = all.len(),
+            tracked,
             candidates = by_age.len(),
             looked,
             empty_locks,
@@ -2616,18 +2662,23 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32, filled: bool) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        TARGET_MEMORY.add(bytes, filled);
+        if filled {
+            KINDS[0].fetch_add(1, Relaxed);
+            KINDS[1].fetch_add(bytes, Relaxed);
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
-            filled: false,
+            filled,
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -2644,15 +2695,20 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         tiled: crate::tiles::Tiled,
+        filled: bool,
     ) -> HostTexture {
-        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        if filled {
+            KINDS[0].fetch_add(1, Relaxed);
+        }
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
-            filled: false,
+            filled,
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -2670,6 +2726,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        TARGET_MEMORY.remove(self.bytes, self.filled);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
@@ -2739,6 +2796,17 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// Pins a copy without making one or counting an eligibility check as use.
+#[cfg(windows)]
+pub(crate) fn peek_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let host = &resource(this).host;
+    let made = host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map(|(copy, _)| copy.clone())
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2896,14 +2964,6 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
         return None;
     }
     hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
-}
-
-/// The first level a view of title texture `this` may show, if its host
-/// copy is made level by level and some level is held and has memory
-/// (`crate::tiles::Tiled::first_shown`).
-#[cfg(windows)]
-pub(crate) fn first_shown(this: This) -> Option<u32> {
-    host_tiled(this)?.tiled()?.first_shown()
 }
 
 /// A host copy made without memory of its own (`crate::tiles`), as a
@@ -3354,25 +3414,20 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// frame listing, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    placed_known(address, desc)
 }
 
 /// From which level on the title texture's host copy was filled, and from
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    let copy = made_copy(resource)?;
+    let held = *copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+    held.map(|upload| (upload.first, upload.digest))
 }
 
-/// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
 #[cfg(windows)]
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+fn placed_texture_key(desc: &[u32; 14]) -> [u32; 14] {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -3380,12 +3435,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
         key[1] = 0;
         key[13] = 0;
     }
+    key
+}
+
+/// The resource for a texture placed at `address` with the resource
+/// description `desc` (as words), made on first use.
+#[cfg(windows)]
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let raw = *desc;
+    let key = placed_texture_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
@@ -4981,6 +5044,26 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+    }
+
+    #[test]
+    fn only_host_written_texture_memory_restarts_the_target_reserve() {
+        const MIB: u64 = 1 << 20;
+        let targets = super::TargetMemory::new();
+        let most = 2176 * MIB;
+        let settle = 20_000;
+        targets.add(1160 * MIB, false);
+        assert_eq!(targets.sample(most, settle, || 1000), (1160 * MIB, 1016 * MIB));
+        targets.add(900 * MIB, true);
+        assert_eq!(targets.sample(most, settle, || 20_999), (1160 * MIB, 1016 * MIB));
+        assert_eq!(targets.sample(most, settle, || 21_000), (1160 * MIB, 0));
+        targets.remove(900 * MIB, true);
+        assert_eq!(targets.sample(most, settle, || 21_001), (1160 * MIB, 0));
+
+        targets.add(128 * MIB, false);
+        assert_eq!(targets.sample(most, settle, || 21_002), (1288 * MIB, 888 * MIB));
+        targets.remove(128 * MIB, false);
+        assert_eq!(targets.sample(most, settle, || 41_002), (1160 * MIB, 0));
     }
 
     /// A placed texture viewed from a later level has a host copy of that

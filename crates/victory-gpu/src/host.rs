@@ -464,7 +464,14 @@ fn sweep() -> Option<SpareRelease> {
     stage.next("sweep: residency accounting");
     crate::residency::refresh();
     stage.next("sweep: spare chunks");
-    let spare = if crate::residency::pressured() { trim_spare_chunks() } else { None };
+    let spare = if crate::residency::pressured() {
+        let spare = trim_spare_chunks();
+        stage.next("sweep: idle command lists");
+        crate::list::trim_idle_lists();
+        spare
+    } else {
+        None
+    };
     stage.next("sweep: memory pools");
     crate::pool::room(host().and_then(|h| h.video_memory()));
     stage.next("sweep: pipeline library");
@@ -493,15 +500,28 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_counted(object, 1);
+}
+
+/// Drops a batch of objects against one submission cutoff. The newest
+/// possible use of any object has already been recorded when this is called.
+pub(crate) fn retire_batch<T: 'static>(objects: Vec<T>) {
+    if !objects.is_empty() {
+        let count = objects.len() as u64;
+        retire_counted(objects, count);
+    }
+}
+
+fn retire_counted<T: 'static>(object: T, count: u64) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -857,7 +877,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -941,6 +960,7 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        crate::pipeline::samplers::prime(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1104,6 +1124,34 @@ mod tests {
             let mut out = vec![0x77u8; 0x1_0000];
             assert_eq!(super::read_there(at.add(0x5_0000), &mut out), 0);
             assert!(out.iter().all(|&b| b == 0));
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_reads_clear_gaps_and_pages_lost_after_the_snapshot() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const PAGE: usize = 4 << 10;
+        const SIZE: usize = 5 * BLOCK;
+        // SAFETY: this test owns the allocation and records only its own
+        // ranges. The decommitted page is read through the fault-safe copy.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            at.write_bytes(0xe5, SIZE);
+            for block in [1, 3] {
+                crate::title_memory_view(at.add(block * BLOCK) as usize, BLOCK, 91, 0);
+            }
+            assert_ne!(VirtualFree(at.add(3 * BLOCK + PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+            let mut dst = vec![0x67; SIZE];
+            assert_eq!(super::read_there(at, &mut dst), 2 * BLOCK - PAGE);
+            for (i, &value) in dst.iter().enumerate() {
+                let readable = i / BLOCK == 1
+                    || (i / BLOCK == 3 && !(PAGE..2 * PAGE).contains(&(i % BLOCK)));
+                assert_eq!(value, if readable { 0xe5 } else { 0 }, "byte {i:#x}");
+            }
+            crate::inplace::views_gone(at as usize, SIZE);
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
         }
     }
@@ -8949,6 +8997,36 @@ impl Batch {
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
 
+    /// Runs independent refreshes after the submission's write watch is ready.
+    fn update_wide(
+        refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+        check_unchanged: bool,
+    ) {
+        // Large batches are mostly checks, so claim several at a time and
+        // count skipped copies once per claim. Textures keep individual jobs.
+        let grain = if check_unchanged { 8 } else { 1 };
+        crate::shadow::wide_each(textures.len() + refreshes.len().div_ceil(grain), move |job| {
+            let Some(copy_job) = job.checked_sub(textures.len()) else {
+                textures[job].refresh();
+                return;
+            };
+            let first = copy_job * grain;
+            let end = (first + grain).min(refreshes.len());
+            let mut unchanged = 0;
+            for (shadow, from, to) in &refreshes[first..end] {
+                if check_unchanged && shadow.nothing_new(*from, *to - *from) {
+                    unchanged += 1;
+                } else {
+                    Self::update(shadow, *from, *to);
+                }
+            }
+            if unchanged != 0 {
+                FLUSHES[2].fetch_add(unchanged, Ordering::Relaxed);
+            }
+        });
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -9022,19 +9100,7 @@ impl Batch {
             crate::watch::ask_ahead(ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        Self::update_wide(spans, due, many);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9182,15 +9248,8 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                let many = self.refreshes.len() > FEW;
+                Self::update_wide(std::mem::take(&mut self.refreshes), Vec::new(), many);
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -9379,28 +9438,34 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
     let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
+    if len == 0 {
+        return 0;
     }
-    for (at, n) in runs {
-        let piece = &mut dst[at - start..at - start + n];
+    let known = crate::inplace::shown_runs(start, len);
+    let whole = [(start, len)];
+    let runs = if known.is_empty() { &whole[..] } else { &known[..] };
+    let mut got = 0;
+    let mut covered = 0;
+    for &(at, n) in runs {
+        let from = at - start;
+        if from > covered {
+            dst[covered..from].fill(0);
+        }
+        covered = covered.max(from + n);
+        let piece = &mut dst[from..from + n];
         if read_into(at as *const u8, piece) {
             got += n;
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
+        // A failed read may have written its first pages. Each smaller
+        // piece below is overwritten on success or cleared on failure.
         for_pieces(at, n, 64 << 10, |from, n| {
             let piece = &mut dst[from - start..from - start + n];
             if read_into(from as *const u8, piece) {
                 got += n;
                 return;
             }
-            piece.fill(0);
             for_pieces(from, n, 4 << 10, |from, n| {
                 let piece = &mut dst[from - start..from - start + n];
                 if read_into(from as *const u8, piece) {
@@ -9411,6 +9476,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
             });
         });
     }
+    dst[covered..].fill(0);
     got
 }
 
@@ -9879,7 +9945,7 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
+                if let Some([budget, used, blocks, buffers, targets, line, target_bytes]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
@@ -9889,6 +9955,9 @@ impl Meter {
                          {line} MB ({:.1} % of a budget of {budget} MB): {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
+                    );
+                    tracing::info!(
+                        "host-written textures: {target_bytes} MiB allocated, {targets} MiB reserved for their growth"
                     );
                 }
                 let [looks, mapped, same, staged, all, made, views] =

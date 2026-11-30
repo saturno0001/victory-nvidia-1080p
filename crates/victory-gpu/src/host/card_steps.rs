@@ -265,11 +265,19 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut taken = vec![false; does.len()];
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut buffer_copies = Vec::new();
+    let mut picked = 0;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                buffer_copies.push(i);
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
@@ -277,6 +285,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        picked += more.len();
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
@@ -292,8 +301,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if picked > MOST {
             return Err("too many steps depend on it");
+        }
+        if written.is_empty() {
+            // Fills read from title memory. With no selected writes, only
+            // a copy overwriting one of those reads can be pulled in.
+            more.extend(buffer_copies.iter().copied().filter(|&i| {
+                !taken[i] && reads_writes(&does[i]).is_some_and(|(_, dst)| touched(&read, dst))
+            }));
+            continue;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -326,6 +343,9 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
+    if written.is_empty() {
+        return Ok(order.into_iter().map(|i| (i, 0)).collect());
+    }
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
@@ -508,14 +528,19 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
+/// The recorded fill destinations for `chosen`, in command order. The
+/// entries from a list are read under one lock, even when it has thousands.
+fn fill_targets(runs: &[&HostList], steps: &[(usize, usize)], chosen: &[(usize, u32)]) -> Vec<Option<FillTo>> {
+    let mut targets = Vec::with_capacity(chosen.len());
+    for group in chosen.chunk_by(|a, b| steps[a.0].0 == steps[b.0].0) {
+        let address = steps[group[0].0].0;
+        let deferred = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == address).map(|list| list.deferred());
+        targets.extend(group.iter().map(|&(i, _)| match deferred.as_ref().and_then(|list| list.copies.get(steps[i].1)) {
+            Some(Step::Fill(_, _, _, to)) => to.clone(),
+            _ => None,
+        }));
     }
+    targets
 }
 
 /// A step done on the card.
@@ -712,7 +737,8 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        for &(i, level) in &chosen {
+        let targets = fill_targets(runs, &steps, &chosen);
+        for (&(i, level), target) in chosen.iter().zip(targets) {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -766,7 +792,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match target {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,

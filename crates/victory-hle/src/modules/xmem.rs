@@ -683,62 +683,84 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    // Cold Project VI v0.3.38: smaller sections reduce the number of views
+    // contending for the same Windows section lock during streaming.
+    static SECTION_PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_SECTION_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if mb == 0 { usize::MAX } else { mb.saturating_mul(MIB / PAGE) }
+    });
+    allocate_physical_pages(flags, count, pages, *SECTION_PAGES)
+}
+
+fn allocate_physical_pages(flags: u64, count: *mut usize, pages: *mut usize, per: usize) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n == 0 || n.checked_mul(PAGE).is_none() {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+    }
+    let committed = on_wine();
+    let mut sections = Vec::new();
+    if sections.try_reserve_exact(n.div_ceil(per)).is_err() {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
     }
+    for offset in (0..n).step_by(per) {
+        let chunk = (n - offset).min(per);
+        let size = chunk * PAGE;
+        // Pages commit as they are used. Under Wine, committing the
+        // section up front makes a sparse file and avoids one wineserver
+        // request for each page.
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | if committed { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, chunk, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null. Earlier sections close on drop.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push((offset, Arc::new(Section {
+            handle,
+            pages: chunk,
+            window: std::sync::OnceLock::new(),
+            committed: (0..chunk.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        })));
+    }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    for (_, section) in &sections {
+        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, committed);
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for (offset, section) in sections {
+        for index in 0..section.pages {
+            let slice = Slice { section: section.clone(), index };
+            table.pages.insert(first + (offset + index) * FRAMES, slice);
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -3745,6 +3767,24 @@ mod tests {
         assert!(busy_after(true, ms(15), ms(250)) && !busy_after(true, ms(12), ms(250)));
         // A window without a call, then one short one.
         assert!(!busy_after(true, ms(5), ms(4000)));
+    }
+
+    #[test]
+    fn physical_pages_keep_their_contents_across_section_boundaries() {
+        let mut pages = [0; 33];
+        let mut count = pages.len();
+        let per = 2 * MIB / PAGE;
+        assert_eq!(allocate_physical_pages(0, &mut count, pages.as_mut_ptr(), per), 1);
+        assert_eq!(count, pages.len());
+        assert!(pages.windows(2).all(|pair| pair[1] == pair[0] + FRAMES));
+        let groups = runs(&pages, 0, count * PAGE).unwrap();
+        assert_eq!(groups.iter().map(|(_, count)| *count).collect::<Vec<_>>(), [32, 1]);
+        assert!(groups.iter().all(|(slice, _)| slice.index == 0));
+        assert!(page_window(&pages, per * PAGE - 1, 2).is_none());
+        assert!(write_physical(&pages, per * PAGE - 1, &[17, 29]));
+        assert_eq!(page_bytes(pages[per - 1])[PAGE - 1], 17);
+        assert_eq!(page_bytes(pages[per])[0], 29);
+        assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
     }
 
     #[test]

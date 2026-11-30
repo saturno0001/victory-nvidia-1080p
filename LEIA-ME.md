@@ -1,4 +1,4 @@
-# VIctory-NVIDIA 1080p — build consolidada
+# VIctory-NVIDIA 1080p — pré-compilação persistente
 
 1. Extraia o ZIP em uma pasta nova no Windows.
 2. Rode `Get-NVIDIA-DLSS.cmd` uma vez se for usar DLSS. O instalador busca os arquivos da NVIDIA.
@@ -6,7 +6,7 @@
 
 Pressione Enter para escolher **Qualidade**. O menu também oferece **Equilibrado**, **Desempenho**, **DLAA** e **Desligado**. A saída é de 1920 × 1080. A geração de quadros fica desligada. O lançador abre sem limite fixo de FPS. A taxa em gameplay depende do hardware e da cena.
 
-O menu F1 salva opções de imagem e de FPS. Depois que o jogo gerar um catálogo local, o lançador pode preparar shaders conhecidos e até 32 pipelines antes da próxima abertura. As pastas `cache` e `data` guardam o cache da build e os seus saves.
+O menu F1 salva as opções de imagem e de FPS. Na primeira abertura, o VIctory registra os shaders e pipelines encontrados. Depois, prepara o catálogo disponível antes de abrir o jogo e reutiliza as entradas compatíveis. O primeiro preparo completo pode levar dezenas de minutos. As pastas `cache` e `data` guardam o catálogo e os seus saves.
 
 Para abrir com parâmetros fixos pelo PowerShell:
 
@@ -14,6 +14,8 @@ Para abrir com parâmetros fixos pelo PowerShell:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\play-rtx-1080p.ps1 -Exe 'D:\Games\MinhaCopia' -Dlss balanced -Fps 60
 ```
 
+Depois de gerar um catálogo, acrescente `-SomentePreparo` para preparar o cache com o jogo fechado.
+
 Inclui o executável do VIctory, o perfil e os scripts. Use os arquivos da sua própria cópia do jogo. O binário de 64 bits e o perfil vêm do código-fonte no mesmo tag da release, sob GPL-3.0.
 
-[Código-fonte](https://github.com/saturno0001/victory-nvidia-1080p/tree/rtx5060-consolidado-20261128)
+[Código-fonte](https://github.com/saturno0001/victory-nvidia-1080p/tree/rtx5060-cache-20261129)

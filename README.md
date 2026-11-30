@@ -1,14 +1,16 @@
 # VIctory-NVIDIA 1080p
 
-## Versão consolidada com seletor de DLSS
+## Versão de teste com pré-compilação persistente
 
-[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-consolidado-20261128)
+[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-cache-20261129)
 
 Extraia o ZIP em uma pasta nova. Execute `Get-NVIDIA-DLSS.cmd` uma vez. Clique duas vezes em `Jogar VIctory.cmd`, escolha Qualidade, Equilibrado, Desempenho, DLAA ou Desligado e indique a pasta da sua cópia do jogo.
 
-A build `363E54FA53EE` usa **1920 × 1080**, com geração de quadros desligada e sem trava de 30 FPS por padrão. O F1 salva opções de imagem e de FPS no lançador. Quando o catálogo local estiver disponível, o lançador prepara shaders conhecidos e até 32 pipelines antes de abrir. No PowerShell, use `-Dlss performance -Fps 30` para escolher o modo e o limite pelo comando.
+O perfil usa **1920 × 1080**, com geração de quadros desligada e sem trava de 30 FPS por padrão. O F1 salva as opções de imagem e de FPS. No PowerShell, use `-Dlss performance -Fps 30` para escolher o modo e o limite pelo comando.
 
-Inclui correções para paletas de texturas adjacentes, a tabela de páginas do terreno, a gravação do cache de pipelines e a interpolação das saídas dos shaders de malha. Os testes cobriram o tradutor e o preparo do cache. A madeira do cais e os 30 FPS estáveis ainda aguardam confirmação em jogo nesta build.
+Na primeira abertura do ZIP, o VIctory registra os shaders e pipelines que encontrar. A partir da segunda abertura, percorre o catálogo disponível antes de iniciar o jogo e reutiliza o cache compatível do SSD e do driver. O primeiro preparo de um catálogo grande pode levar dezenas de minutos. Use `-SomentePreparo` para fazer essa etapa com o jogo fechado depois que o catálogo existir.
+
+A atualização agrupa cópias de memória para a GPU, melhora o reaproveitamento de uploads e libera buffers de trabalho ociosos. O preparo e a reutilização do cache passaram por teste na RTX 5060. A madeira do cais e os 30 FPS estáveis ainda aguardam confirmação em jogo nesta versão.
 
 ![Cinemática na RTX 5060 com leitura instantânea de 35,2 FPS na build anterior](docs/capturas/cinematica-rtx-5060.png)
 

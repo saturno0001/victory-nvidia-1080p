@@ -17,6 +17,7 @@ use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, Textu
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
+use crate::console::{self, Console};
 use crate::{HleModule, hle_export};
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
@@ -46,6 +47,121 @@ const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
+
+// Colour SW_64KB_R_X address equations, ordered by log2(bytes per element).
+// Each row gives the low address bits XORed in for each set bit of X or Y.
+// Confirmed against XG 10.0.26100.9661 on Lockhart and Anaconda.
+const RENDER_XOR_S: [[[u16; 10]; 2]; 5] = [
+    [[0x1, 0x2, 0x4, 0x8, 0x200, 0xc00, 0x1100, 0x4000, 0x8000, 0x2000],
+     [0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2100, 0x8000, 0x4000, 0]],
+    [[0x2, 0x4, 0x8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000, 0],
+     [0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000, 0]],
+    [[0x4, 0x8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000, 0, 0],
+     [0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000, 0]],
+    [[0x8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000, 0, 0],
+     [0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000, 0, 0]],
+    [[0x10, 0x40, 0x800, 0x2000, 0x200, 0x8400, 0x4100, 0, 0, 0],
+     [0x20, 0x80, 0x1000, 0x4000, 0x300, 0x400, 0x8100, 0x2000, 0, 0]],
+];
+const RENDER_XOR_X: [[[u16; 10]; 2]; 5] = [
+    [[0x1, 0x2, 0x4, 0x8, 0x200, 0x800, 0x1400, 0x4100, 0x9000, 0],
+     [0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2800, 0x8100, 0x1000, 0]],
+    [[0x2, 0x4, 0x8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0],
+     [0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000, 0]],
+    [[0x4, 0x8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0],
+     [0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000, 0]],
+    [[0x8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000, 0],
+     [0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000, 0]],
+    [[0x10, 0x40, 0x2000, 0x1000, 0x200, 0x800, 0x8400, 0x100, 0x1000, 0],
+     [0x20, 0x80, 0x4000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000, 0]],
+];
+
+/// The data plane of a single-mip, single-sampled 2D render target.
+/// The pipe XOR includes coordinate bits beyond the address tile.
+struct ColourAddress<'a> {
+    layout: &'a Layout,
+    masks: &'static [[u16; 10]; 2],
+    slice_base: u64,
+    rotate: u16,
+}
+
+impl<'a> ColourAddress<'a> {
+    fn new(layout: &'a Layout, console: Console, slice: u32) -> Option<Self> {
+        if layout.desc.swizzle != Swizzle::SW_64KB_R_X
+            || layout.desc.dimension != Dimension::Tex2d
+            || layout.desc.block != 1
+            || layout.desc.samples != 1
+            || layout.mips.len() != 1
+            || slice >= layout.slices
+        {
+            return None;
+        }
+        let (table, pipes) = match console {
+            Console::SeriesS => (&RENDER_XOR_S, 2),
+            Console::SeriesX => (&RENDER_XOR_X, 3),
+        };
+        Some(Self {
+            layout,
+            masks: &table[layout.desc.element_bytes.trailing_zeros() as usize],
+            slice_base: u64::from(slice) * layout.slice_size,
+            rotate: ((slice.reverse_bits() >> (32 - pipes)) << 9) as u16,
+        })
+    }
+
+    fn axis(mut coord: u32, masks: &[u16; 10]) -> u16 {
+        coord &= (1 << masks.len()) - 1;
+        let mut bits = 0;
+        while coord != 0 {
+            bits ^= masks[coord.trailing_zeros() as usize];
+            coord &= coord - 1;
+        }
+        bits
+    }
+
+    fn row(&self, y: u32) -> (u64, u16) {
+        let [width, height, _] = self.layout.block;
+        let tiles = u64::from(y / height) * u64::from(self.layout.mips[0].pitch / width);
+        (self.slice_base + (tiles << 16), Self::axis(y, &self.masks[1]) ^ self.rotate)
+    }
+
+    fn column(&self, x: u32) -> (u64, u16) {
+        (u64::from(x / self.layout.block[0]) << 16, Self::axis(x, &self.masks[0]))
+    }
+
+    fn offset(&self, x: u32, y: u32) -> u64 {
+        let (row, row_xor) = self.row(y);
+        let (column, column_xor) = self.column(x);
+        row + column + u64::from(row_xor ^ column_xor)
+    }
+
+    fn copy<const DETILE: bool>(&self, src: &[u8], dst: &mut [u8], pitch: usize) -> Result<(), Error> {
+        let mip = &self.layout.mips[0];
+        let bytes = self.layout.desc.element_bytes as usize;
+        let width = mip.width as usize * bytes;
+        let linear_size = (mip.height as usize - 1) * pitch + width;
+        let (tiled, linear) = if DETILE { (src.len(), dst.len()) } else { (dst.len(), src.len()) };
+        if pitch < width || tiled < self.layout.size as usize || linear < linear_size {
+            return Err(Error::TooSmall);
+        }
+        // The low four bits of each colour pattern are contiguous at
+        // 16-byte boundaries. Neither the row nor the slice XOR changes
+        // those bits. Reuse the column addresses on every row.
+        let columns: Vec<_> = (0..mip.width).step_by(16 / bytes).map(|x| self.column(x)).collect();
+        for y in 0..mip.height {
+            let (row, row_xor) = self.row(y);
+            let linear_row = y as usize * pitch;
+            for (chunk, &(column, column_xor)) in columns.iter().enumerate() {
+                let start = chunk * 16;
+                let len = (width - start).min(16);
+                let tiled = (row + column + u64::from(row_xor ^ column_xor)) as usize;
+                let linear = linear_row + start;
+                let (from, to) = if DETILE { (tiled, linear) } else { (linear, tiled) };
+                dst[to..][..len].copy_from_slice(&src[from..][..len]);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The mode the console's library picks for a description: linear for 1D,
 /// the XOR render and depth modes for targets, else 4 KiB standard
@@ -92,6 +208,15 @@ pub struct Computer {
     desc: ResourceDesc,
     mips: u32,
     texture: Texture,
+}
+
+impl Computer {
+    fn colour_address(&self, plane: u32, slice: u32) -> Option<ColourAddress<'_>> {
+        if plane != 0 || self.desc.flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != ALLOW_RENDER_TARGET {
+            return None;
+        }
+        ColourAddress::new(&self.texture.planes[0].layout, console::current(), slice)
+    }
 }
 
 type This = *mut Computer;
@@ -219,8 +344,8 @@ const _: () = assert!(size_of::<MipOut>() == 0x70);
 const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
-/// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
+/// Fallback for modes whose addresses we do not implement: the 256-byte
+/// mode of the same kind (3 for render), or the depth mode itself.
 fn tail_swizzle(swizzle: Swizzle) -> u32 {
     match swizzle.0 {
         2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
@@ -260,11 +385,16 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
+            let addressable = l.addressable();
+            out.swizzle = if addressable { l.desc.swizzle.0 } else { tail_swizzle(l.desc.swizzle) };
+            // XG reports the tail coordinates even for thin mip tails
+            // that also report a byte offset.
+            if addressable || l.thick {
+                out.tail_position = t.x | t.y << 11;
+            }
             if l.thick {
                 // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
             } else {
                 out.offset = u64::from(t.offset);
                 out.slice_size = slice;
@@ -396,9 +526,11 @@ extern "system" fn copy_into(
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = if let Some(colour) = c.colour_address(plane, a.slice) {
+        colour.copy::<false>(linear, tiled, row as usize)
+    } else {
+        a.layout.tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     }
@@ -413,7 +545,7 @@ extern "system" fn copy_from(
     linear: *mut u8,
     plane: u32,
     subresource: u32,
-    _sample: u32,
+    sample: u32,
     tiled: *const u8,
     row: u32,
     depth: u32,
@@ -433,9 +565,11 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
-    let r = a
-        .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+    let r = if sample == 0 && let Some(colour) = c.colour_address(plane, a.slice) {
+        colour.copy::<true>(tiled, linear, row as usize)
+    } else {
+        a.layout.detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+    };
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
     }
@@ -549,20 +683,26 @@ extern "system" fn element_offset(
     x: u64,
     y: u32,
     z: u32,
-    _sample: u32,
+    sample: u32,
     bit: *mut u32,
 ) -> u64 {
     if !bit.is_null() {
         // SAFETY: the caller passes room for the bit position or null.
         unsafe { bit.write(0) };
     }
-    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+    let c = computer(this);
+    let Some(p) = c.texture.planes.get(plane as usize) else {
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
     match p.layout.offset(mip, x, y, z) {
         Ok(at) => p.offset + at,
         Err(e) => {
+            if e == Error::Unsupported && sample == 0
+                && let Some(colour) = c.colour_address(plane, z)
+            {
+                return p.offset + colour.offset(x, y);
+            }
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
             0
         }
@@ -654,6 +794,43 @@ mod tests {
     }
 
     #[test]
+    fn colour_target_addresses_include_tile_and_array_bits() {
+        let mut d = desc(257, 129, 1, 28, 0x11b);
+        d.flags = ALLOW_RENDER_TARGET;
+        d.depth_or_array = 3;
+        let t = texture(&d).unwrap();
+        let l = &t.planes[0].layout;
+        // At the next 64 KiB tile in array slice 1, as reported by XG.
+        assert_eq!(ColourAddress::new(l, Console::SeriesS, 1).unwrap().offset(128, 0), 0x78400);
+        assert_eq!(ColourAddress::new(l, Console::SeriesX, 1).unwrap().offset(128, 0), 0x78900);
+        d.mips = 2;
+        let mipped = texture(&d).unwrap();
+        assert!(ColourAddress::new(&mipped.planes[0].layout, Console::SeriesS, 1).is_none());
+    }
+
+    #[test]
+    fn colour_copies_keep_padding_and_other_slices() {
+        let mut d = desc(17, 3, 1, 28, 0x11b);
+        d.flags = ALLOW_RENDER_TARGET;
+        d.depth_or_array = 2;
+        let t = texture(&d).unwrap();
+        let l = &t.planes[0].layout;
+        let colour = ColourAddress::new(l, Console::SeriesS, 1).unwrap();
+        let (row, visible) = (73usize, 68usize);
+        let source: Vec<_> = (0..3 * row).map(|i| i as u8).collect();
+        let mut tiled = vec![0x96; l.size as usize];
+        let mut result = vec![0x42; source.len()];
+        assert_eq!(colour.copy::<false>(&source, &mut tiled, row), Ok(()));
+        assert!(tiled[..l.slice_size as usize].iter().all(|&byte| byte == 0x96));
+        assert_eq!(colour.copy::<true>(&tiled, &mut result, row), Ok(()));
+        for (input, output) in source.chunks_exact(row).zip(result.chunks_exact(row)) {
+            assert_eq!(input[..visible], output[..visible]);
+            assert!(output[visible..].iter().all(|&byte| byte == 0x42));
+        }
+        assert_eq!(colour.copy::<true>(&tiled, &mut result, visible - 1), Err(Error::TooSmall));
+    }
+
+    #[test]
     fn suggestions_follow_the_use() {
         let mut out = 0;
         let mut d = desc(256, 256, 1, 98, 0);
@@ -688,6 +865,9 @@ mod tests {
         assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
         assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
         assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
+        // October 2026 GDKX, xg_xs.dll: a tail mip keeps the resource's
+        // swizzle and reports its position even when OffsetBytes is set.
+        assert_eq!((p.mips[8].swizzle, p.mips[8].tail_position), (10, 8 << 11));
 
         type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
         type From =
