@@ -60,14 +60,15 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Use arithmetic for full-mask lane counts and skip group-uniform broadcasts
+/// in mesh shaders. This is still experimental.
+pub const MESH_LANE: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+pub const ALL: u32 = MODULE | FIRST | WIDE | MESH_LANE;
+/// The passes that run when nothing says which.
+pub const DEFAULT: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -1305,6 +1306,26 @@ mod tests {
         assert_eq!(body(&m, head), 2, "the step and the test");
         assert_eq!(body(&m, exit), 1);
         m.write();
+    }
+
+    #[test]
+    fn mesh_group_broadcast_requires_uniform_operands() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let group = k.m.function("dx.op.groupId.i32", ty, Some(Attr::ReadNone), false);
+        let thread = k.m.function("dx.op.threadId.i32", ty, Some(Attr::ReadNone), false);
+        let axis = k.m.i32(0);
+        let group_id_op = k.m.i32(94);
+        let thread_id_op = k.m.i32(93);
+        let group_id = k.m.call(k.b, group, vec![group_id_op, axis]);
+        let thread_id = k.m.call(k.b, thread, vec![thread_id_op, axis]);
+        let lanes = k.m.i32(128);
+        let base = k.m.bin(k.b, Bin::Mul, group_id, lanes);
+        let per_lane = k.m.bin(k.b, Bin::Add, base, thread_id);
+        assert!(k.m.group_uniform_integer(base, 4));
+        assert!(!k.m.group_uniform_integer(per_lane, 4));
+        assert!(!k.m.group_uniform_integer(base, 1));
     }
 
     #[test]

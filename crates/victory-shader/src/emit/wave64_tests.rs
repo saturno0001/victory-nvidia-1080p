@@ -12,6 +12,53 @@ use crate::native::{
 };
 use crate::{ShaderError, io, ir, resource, structure};
 
+#[test]
+#[ignore = "requires the local water shader fixtures and RTX adapter"]
+fn water_wave32_paths_validate_and_keep_bindings() {
+    use std::path::PathBuf;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    let fixtures = PathBuf::from(std::env::var_os("VICTORY_TEST_WATER_SHADERS").expect("local shader fixtures"));
+    let output = PathBuf::from(std::env::var_os("VICTORY_TEST_WATER_OUTPUT").expect("shader output folder"));
+    let host = Host::new(false).expect("D3D12 hardware adapter");
+    // SAFETY: plain queries on the active D3D12 device and DXGI factory.
+    let adapter = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).unwrap().GetDesc1().unwrap()
+    };
+    let end = adapter.Description.iter().position(|&c| c == 0).unwrap_or(adapter.Description.len());
+    let adapter = String::from_utf16_lossy(&adapter.Description[..end]);
+    assert!(adapter.contains("RTX 5060"), "{adapter}");
+    lower::set_host_max_wave(32);
+    super::set_host_nvidia(true);
+    super::set_view_heap_limit(999_999);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator");
+    for hash in ["1aa247ed3653b616", "5dc3b25986622949", "6f225b641c5b0708"] {
+        let bytes = std::fs::read(fixtures.join(format!("{hash}.cdxil"))).unwrap();
+        let mut baseline = super::translate_water_mode(&bytes, 0).expect("baseline water shader");
+        let mut corrected = super::translate_water_mode(&bytes, 1).expect("fixed water shader");
+        let mut fallback = super::translate_water_mode(&bytes, 2).expect("fixed water shader with fallback");
+        assert_ne!(baseline.dxil, corrected.dxil, "{hash} did not change");
+        assert_eq!(corrected.dxil == fallback.dxil, hash != "1aa247ed3653b616");
+        assert_eq!(baseline.user_data, corrected.user_data);
+        assert_eq!(baseline.user_data, fallback.user_data);
+        for shader in [&corrected, &fallback] {
+            assert_eq!(baseline.root_cbvs, shader.root_cbvs);
+            assert_eq!(baseline.root_srvs, shader.root_srvs);
+            assert_eq!(baseline.root_uavs, shader.root_uavs);
+        }
+        validator.validate(&mut baseline.dxil).unwrap();
+        let (root, _) = host.compute_pipeline(&baseline).expect("baseline compute pipeline");
+        for (name, shader) in [("original", &mut baseline), ("corrigido", &mut corrected), ("luz-geral", &mut fallback)] {
+            validator.validate(&mut shader.dxil).unwrap();
+            host.compute_pipeline_with(&root, &shader.dxil).expect("compatible compute pipeline");
+            let folder = output.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("{hash}.dxil")), &shader.dxil).unwrap();
+        }
+    }
+    eprintln!("9 water shader variants accepted on {adapter}");
+}
+
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 #[test]

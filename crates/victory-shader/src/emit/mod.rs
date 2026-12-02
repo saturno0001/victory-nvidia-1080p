@@ -100,6 +100,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod water_light_writers;
+mod water_tile_append;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -120,7 +122,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -289,7 +291,7 @@ pub fn builder_bounds() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: 63, the passes from 1 to 32 below.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -297,7 +299,9 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked).
+///   128 simplifies full-mask lane counts and group-uniform broadcasts
+///   in mesh shaders (not on unless asked).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -367,6 +371,46 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
+///
+/// Measured on an RTX 4070 SUPER (city1, the night drive, replayed turn by
+/// turn with the CPU's writes as recorded, `--no-merge`; the replay is 2 GB
+/// over the card's budget, as the game runs near it). In two of four replays
+/// the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four
+/// bits: `CS_GatherRaymarchedLocalLightsClassified30` (`1ac5f63486c4698b`)
+/// 5.0 -> 1.2 and 3.3 -> 0.9 ms (MAX_MIN and MED3 alone: 4.6 -> 0.8), the
+/// tiled lighting `TL_PS_NoDir` (`48e74d16cbfa45e3`) 4.1 -> 0.2 and 2.6 ->
+/// 0.2 ms (LEGACY with ZERO_SIGN, its own code alone); in the other two the
+/// old forms ran fast too (30.8 -> 31.5 and 32.1 -> 30.7 ms, no pipeline off
+/// by more than its noise): the cost of the old forms depends on where the
+/// system put memory, as a spilling program's would. The outputs of both
+/// differ between translations no more than between two runs of one with a
+/// full wait after every command (`--wait-all`); without it the faster
+/// lighting read unfinished inputs in two of five replays (a band without
+/// light), the capture lacking the frame's 80 enhanced barriers. (An
+/// earlier ZERO_SIGN that turned a -0 product to +0 also turned an underflow
+/// of two numbers to +0; one replay of the lighting had 18 texels of 2,300.)
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = 0;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -382,6 +426,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -515,9 +563,10 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let water = water_wave32_mode();
+    match translate_water_mode(container, water) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            lower::with_first_half_pairs(|| translate_water_mode(container, water))
         }
         other => other,
     }
@@ -687,13 +736,38 @@ mod fspx_container_tests {
     }
 }
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// The optional water fixes ported from FoxHound 85b56b99.
+/// 1 repairs the tile lists and writers; 2 also sends local-light tiles
+/// through the general lighting pass on wave32.
+pub fn water_wave32_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WATER_WAVE32_FIX").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Which water variant can change a given container's translation on this host.
+pub fn water_cache_variant(container: &[u8]) -> u8 {
+    let mode = water_wave32_mode();
+    if mode == 0 || lower::host_max_wave() != 32 {
+        return 0;
+    }
+    match container.strip_prefix(b"DXBC").and_then(|rest| rest.first_chunk::<16>()).copied() {
+        Some(water_tile_append::CONTAINER_ID) => mode,
+        Some(water_light_writers::TILED | water_light_writers::LOCAL_LIGHTS) => 1,
+        _ => 0,
+    }
+}
+
+fn translate_water_mode(container: &[u8], water: u8) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -705,6 +779,15 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if water != 0 && lower::host_max_wave() == 32 {
+        if c.digest == water_tile_append::CONTAINER_ID {
+            water_tile_append::rewrite(&mut native)?;
+            if water == 2 {
+                water_tile_append::local_to_plain(&mut native)?;
+            }
+        }
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -1565,7 +1648,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::MESH_LANE);
+        assert_eq!(parse_shader_opt(Some("255")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

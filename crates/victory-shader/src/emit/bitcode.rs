@@ -289,6 +289,24 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+
+    /// A short integer expression of group IDs and constants has the same
+    /// value in every lane. Stop at joins, loads, or unrecognised instructions.
+    pub(super) fn group_uniform_integer(&self, value: V, depth: usize) -> bool {
+        match value {
+            V::Const(i) => matches!(self.consts[i as usize].1, Const::Int(_)),
+            V::Inst(i) if depth != 0 => match &self.insts[i as usize].op {
+                Op::Call(f, _) => self.funcs[*f as usize].name == "dx.op.groupId.i32",
+                Op::Bin(
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::Shl | Bin::LShr | Bin::And | Bin::Or | Bin::Xor,
+                    a,
+                    b,
+                ) => self.group_uniform_integer(*a, depth - 1) && self.group_uniform_integer(*b, depth - 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))

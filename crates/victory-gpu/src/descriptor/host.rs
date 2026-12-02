@@ -1246,7 +1246,9 @@ fn host_texture_left_out() {
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    // Slot writes serialize on the queue lock. Look up those slots by
+    // index without walking a tree; the pass orders its snapshot afterward.
+    slots: std::collections::HashMap<u32, Waiting, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1291,13 +1293,23 @@ impl TextureQueue {
         self.put(index, Waiting { due, written: frame, write, requested: 0, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
-    fn prioritize(&mut self, index: u32, frame: u64) -> bool {
+    fn prioritize(&mut self, index: u32, frame: u64, retry_sampled: bool) -> bool {
         let Some(waiting) = self.slots.get_mut(&index) else { return false };
         let seen = frame.saturating_add(1);
         if waiting.requested >= seen {
             return false;
         }
         waiting.requested = seen;
+        // A visible texture whose pages had not arrived can leave its
+        // background backoff early. GPU memory holds and checks of an
+        // uploaded texture keep their own deadlines.
+        if retry_sampled
+            && waiting.looks != 0
+            && waiting.checked.2 == 0
+            && self.held.get(&index) != Some(&waiting.write)
+        {
+            waiting.due = waiting.due.min(frame.saturating_add(8));
+        }
         true
     }
 
@@ -1317,7 +1329,7 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        let (due, _) = self.due_and_census(frame);
+        let (due, _) = self.due_and_census(frame, false);
         due.order(max)
     }
 
@@ -1328,7 +1340,7 @@ impl TextureQueue {
     /// slots in the first gameplay area kept it 1-5 ms a pass, and the
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
-    fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
+    fn due_and_census(&self, frame: u64, sampled_room: bool) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
@@ -1340,12 +1352,13 @@ impl TextureQueue {
             } else if w.looks > 0 {
                 c[2] += 1;
             }
-            if w.due <= frame {
+            let requested = w.requested != 0 && frame.saturating_sub(w.requested - 1) <= 8;
+            if w.due <= frame || sampled_room && requested && self.held.get(&index) == Some(&w.write) {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.requested != 0 && frame.saturating_sub(w.requested - 1) <= 8 {
+                if requested {
                     due.requested.push((index, w.write, again.then_some(w.checked)));
                 } else if w.looks > 0 || w.mapped > 0 {
                     // (Only these can wait for a look again: `recheck`
@@ -1421,12 +1434,20 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { requested, mut again, mut fresh } = self;
+        let Due { mut requested, mut again, mut fresh } = self;
         let preferred = requested.len().min(max);
         let retries = again.len().min(max - preferred);
         let first_looks = fresh.len().min(max - preferred - retries);
         let newest = first_looks.div_ceil(2);
         let oldest = first_looks / 2;
+        if preferred != 0 {
+            // Preserve the slot order of requested textures, regardless of
+            // the snapshot's iteration order or the budget for this pass.
+            if preferred < requested.len() {
+                requested.select_nth_unstable_by_key(preferred, |slot| slot.0);
+            }
+            requested[..preferred].sort_unstable_by_key(|slot| slot.0);
+        }
         order_ends(&mut again, retries, 0, |slot| slot.1);
         order_ends(&mut fresh, newest, oldest, |slot| slot.1);
         let mut order = Vec::with_capacity(preferred + retries + first_looks);
@@ -1445,6 +1466,17 @@ impl Due {
         known.resize(order.len(), None);
         (order, known)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn requested_texture_slots_keep_slot_order_from_an_unordered_snapshot() {
+    let due = Due {
+        requested: vec![(12, 1, None), (4, 8, None), (1, 3, None)],
+        again: vec![(0, 20, None)],
+        fresh: Vec::new(),
+    };
+    assert_eq!(due.order(2), [(1, 3), (4, 8)]);
 }
 
 impl TextureQueue {
@@ -2449,7 +2481,7 @@ impl HostHeap {
     /// ([`TextureQueue::census`]).
     #[cfg(test)]
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame, false);
         (if max == 0 { Vec::new() } else { due.order(max) }, census)
     }
 
@@ -2458,11 +2490,14 @@ impl HostHeap {
     /// ([`TextureQueue::due`]); beside each slot what
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
-    /// and the queue's counts ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
-        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
+    /// the queue's counts, and the length of the sampled-texture prefix.
+    pub(crate) fn texture_slots_due_known(
+        &self, frame: u64, max: usize, sampled_room: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6], usize) {
+        let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame, sampled_room);
+        let preferred = due.requested.len().min(max);
         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
-        (order, known, census)
+        (order, known, census, preferred)
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -2475,13 +2510,23 @@ impl HostHeap {
     }
 
     /// Allow a known sampled texture to use the existing upload budget
-    /// before background refreshes. Backoff and allocation limits still apply.
+    /// before background refreshes. VICTORY_TEXTURE_RETRY_SAMPLED bounds
+    /// the page retry delay for these slots. Allocation limits still apply.
     pub(crate) fn prioritize_texture(&self, index: u32, frame: u64) {
         if index >= self.count || self.texture_slot_write(index) == Some(0) {
             return;
         }
-        if self.queue(super::queue_site::OTHER).prioritize(index, frame) {
-            tracing::debug!(index, frame, "sampled texture queued ahead of background refresh");
+        let mut queue = self.queue(super::queue_site::OTHER);
+        if queue.prioritize(index, frame, crate::asked_for!("VICTORY_TEXTURE_RETRY_SAMPLED"))
+            && tracing::enabled!(target: "victory_gpu::visible_textures", tracing::Level::DEBUG)
+            && let Some(waiting) = queue.slots.get(&index).copied()
+        {
+            let held = (*queue).held.get(&index) == Some(&waiting.write);
+            drop(queue);
+            let heap = std::ptr::from_ref(self) as usize;
+            tracing::debug!(target: "victory_gpu::visible_textures", heap, index, frame,
+                write = waiting.write, due = waiting.due, looks = waiting.looks, mapped = waiting.mapped,
+                held, "sampled texture requested");
         }
     }
 
@@ -3277,6 +3322,8 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                tracing::debug!(target: "victory_gpu::visible_textures", heap = f.heap, index = f.index,
+                    frame = crate::frame::current(), after = f.after, late = f.late.is_some(), "texture upload published");
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3627,18 +3674,20 @@ impl HostHeap {
         self.id
     }
 
-    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
+    /// Gives back ranges of slots returned by [`dynamic`], only if `id`
+    /// matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, ranges: impl IntoIterator<Item = (u32, u32)>) {
         if id != self.id {
             return;
         }
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).release(at, n);
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for (first, count) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                slots.release(at, count);
+            }
+        }
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
@@ -3809,7 +3858,7 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
-    fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+    pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).resource.clone()
     }
 
@@ -6710,7 +6759,7 @@ void main() { result.Store(4 * index, value); }
         assert_eq!(q.census(9)[2], 1);
         // The census made with the slots due is the census.
         for at in [0, 9, frame, u64::MAX] {
-            assert_eq!(q.due_and_census(at).1, q.census(at));
+            assert_eq!(q.due_and_census(at, false).1, q.census(at));
         }
         q.done(17, w17);
         assert!(!q.due(u64::MAX, 100).iter().any(|d| d.0 == 17));
@@ -6753,9 +6802,9 @@ void main() { result.Store(4 * index, value); }
                 _ => {}
             }
         }
-        let (all, checks) = q.due_and_census(2).0.ordered(80);
+        let (all, checks) = q.due_and_census(2, false).0.ordered(80);
         for max in 0..=all.len() {
-            let (order, known) = q.due_and_census(2).0.ordered(max);
+            let (order, known) = q.due_and_census(2, false).0.ordered(max);
             assert_eq!(order, all[..max], "slots at limit {max}");
             assert_eq!(known, checks[..max], "checks at limit {max}");
         }
@@ -6872,7 +6921,7 @@ void main() { result.Store(4 * index, value); }
         assert_eq!((c[2], c[5]), (1, 1));
         assert_eq!(c[4], 15, "the oldest is slot 2's write, not slot 1's");
         for at in [0, 12, 20] {
-            assert_eq!(q.due_and_census(at).1, q.census(at));
+            assert_eq!(q.due_and_census(at, false).1, q.census(at));
         }
     }
 
@@ -7329,14 +7378,14 @@ void main() { result.Store(4 * index, value); }
         q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
+        let (order, known) = q.due_and_census(u64::MAX, false).0.ordered(100);
         assert_eq!(order, q.due(u64::MAX, 100));
         assert_eq!(known.len(), order.len());
         for (&(index, _), knew) in order.iter().zip(&known) {
             assert_eq!(*knew, q.checked(index));
         }
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
-        let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
+        let (order, known) = q.due_and_census(u64::MAX, false).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
     }
 
@@ -7350,20 +7399,70 @@ void main() { result.Store(4 * index, value); }
         q.recheck(30, refresh, 4, (0x2000, 4096), 9, 0, 2);
 
         assert_eq!(q.due(4, 1), [(30, refresh)]);
-        q.prioritize(31, 4);
-        let (order, known) = q.due_and_census(4).0.ordered(2);
+        q.prioritize(31, 4, false);
+        let (order, known) = q.due_and_census(4, false).0.ordered(2);
         assert_eq!(order, [(31, visible), (30, refresh)]);
         assert_eq!(known, [None, q.checked(30)]);
 
         q.hold(31, visible, 8);
-        q.prioritize(31, 5);
+        q.prioritize(31, 5, false);
         assert_eq!(q.due(5, 2), [(30, refresh)]);
         assert_eq!(q.due(8, 1), [(31, visible)]);
         assert_eq!(q.due(15, 1), [(30, refresh)]);
 
-        q.prioritize(31, 16);
+        q.prioritize(31, 16, false);
         q.written(31, 17, 17, false);
         assert_eq!(q.due(17, 1), [(30, refresh)]);
+    }
+
+    #[test]
+    fn sampled_textures_without_new_pages_get_a_bounded_retry() {
+        let mut queue = TextureQueue::default();
+        for index in 1..=5 {
+            queue.written(index, 10, 10, false);
+            let write = queue.slots[&index].write;
+            for frame in [10, 11, 13, 17, 25, 41, 73] {
+                queue.later(index, write, frame, 256);
+            }
+        }
+        queue.hold(2, queue.slots[&2].write, 220);
+        queue.recheck(3, queue.slots[&3].write, 140, (0x2000, 4096), 9, 0, 73);
+        queue.partly(5, queue.slots[&5].write, 140, 4096);
+
+        for index in [1, 2, 3, 5] {
+            assert!(queue.prioritize(index, 78, true));
+        }
+        assert!(queue.due(85, 8).is_empty());
+        assert_eq!(queue.due(86, 8), [(1, queue.slots[&1].write)]);
+        assert_eq!(queue.slots[&2].due, 220);
+        assert_eq!(queue.slots[&3].due, 140);
+        assert_eq!(queue.slots[&4].due, 137);
+        assert_eq!(queue.slots[&5].due, 140);
+
+        let write = queue.slots[&1].write;
+        queue.later(1, write, 86, 256);
+        assert!(queue.prioritize(1, 87, true));
+        assert_eq!(queue.due(95, 8), [(1, write)]);
+    }
+
+    #[test]
+    fn sampled_room_reconsiders_only_current_memory_holds() {
+        let mut queue = TextureQueue::default();
+        for index in 1..=4 {
+            queue.written(index, 0, 0, false);
+        }
+        let sampled = queue.slots[&1].write;
+        for index in [1, 2, 4] {
+            queue.hold(index, queue.slots[&index].write, 200);
+        }
+        queue.later(3, queue.slots[&3].write, 25, 60);
+        queue.written(4, 25, 200, false);
+        for index in [1, 3, 4] {
+            assert!(queue.prioritize(index, 25, false));
+        }
+        assert!(queue.due_and_census(25, false).0.ordered(4).0.is_empty());
+        assert_eq!(queue.due_and_census(25, true).0.ordered(4).0, [(1, sampled)]);
+        assert!(queue.due_and_census(34, true).0.ordered(4).0.iter().all(|(index, _)| *index != 1));
     }
 
     /// What the pass tells of several slots under one take of the lock ends
@@ -7479,7 +7578,7 @@ void main() { result.Store(4 * index, value); }
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release(heap.id(), [(a, 50)]);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -7491,16 +7590,18 @@ void main() { result.Store(4 * index, value); }
         };
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
+        let second = a.dynamic(2).unwrap();
+        let ranges = [(first, 2), (second, 2)];
         let free = || a.slots.lock().unwrap().free();
         let after_alloc = free();
-        a.release(b.id(), first, 2);
+        a.release(b.id(), ranges);
         assert_eq!(
             free(),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
-        assert_eq!(free(), after_alloc + 2);
+        a.release(a.id(), ranges);
+        assert_eq!(free(), after_alloc + 4);
     }
 
     #[test]
@@ -7516,17 +7617,15 @@ void main() { result.Store(4 * index, value); }
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release(heap.id(), [(left, 2)]);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release(heap.id(), [(left, 2), (right, 2)]);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release(heap.id(), [(first, 1), (last, 1)]);
         assert_eq!(heap.dynamic(2), None);
     }
 

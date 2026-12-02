@@ -43,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
-fn build() -> [u8; 32] {
+fn build(indexed_root_srvs: &[[u8; 16]]) -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
@@ -109,7 +109,6 @@ fn build() -> [u8; 32] {
         for (name, digests) in [
             (b"VICTORY_SHADER_WIDE_DIGESTS\0".as_slice(), victory_shader::emit::wide_load_digests()),
             (b"VICTORY_FLAT_PAGE_REUSE_DIGESTS\0".as_slice(), victory_shader::emit::flat_page_reuse_digests()),
-            (b"VICTORY_INDEXED_ROOT_SRV_DIGESTS\0".as_slice(), victory_shader::emit::indexed_root_srv_digests()),
         ] {
             if !digests.is_empty() {
                 bytes.extend_from_slice(name);
@@ -122,6 +121,12 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if !indexed_root_srvs.is_empty() {
+        hash.update(b"VICTORY_INDEXED_ROOT_SRV_DIGESTS\0");
+        for digest in indexed_root_srvs {
+            hash.update(digest);
+        }
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -130,7 +135,31 @@ fn build() -> [u8; 32] {
 
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    // The precompile receipt covers the whole catalog, so it still records the mode.
+    with_water_variant(build(victory_shader::emit::indexed_root_srv_digests()), victory_shader::emit::water_wave32_mode())
+}
+
+/// Indexing root SRVs affects only the containers selected by their DXBC digest.
+/// Keep the prior cache key for selected shaders as well as the base key for others.
+fn indexed_cache_variants<'a>(container: &[u8], indexed: &'a [[u8; 16]]) -> &'a [[u8; 16]] {
+    if indexed.is_empty() {
+        return indexed;
+    }
+    match container.strip_prefix(b"DXBC").and_then(|rest| rest.first_chunk::<16>()) {
+        Some(digest) if !indexed.contains(digest) => &[],
+        _ => indexed,
+    }
+}
+
+fn with_water_variant(build: [u8; 32], mode: u8) -> [u8; 32] {
+    if mode == 0 {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"VICTORY_WATER_WAVE32_FIX\0");
+    hash.update(&[mode]);
+    *hash.finalize().as_bytes()
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -171,7 +200,12 @@ fn lookup(container: &[u8]) -> Result<(HostShader, bool), String> {
         result.map_err(|e| e.to_string())
     };
     let (shader, hit) = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let indexed = indexed_cache_variants(container, victory_shader::emit::indexed_root_srv_digests());
+            let build = build(indexed);
+            let variant = victory_shader::emit::water_cache_variant(container);
+            cached(cache, &with_water_variant(build, variant), container, translate)
+        }
         None => translate(container).map(|shader| (shader, false)),
     }?;
     #[cfg(windows)]
@@ -493,5 +527,19 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+}
+
+#[cfg(test)]
+mod selective_indexed_cache_tests {
+    #[test]
+    fn indexed_root_srv_cache_identity_changes_only_selected_containers() {
+        let selected = [[0x42; 16], [0x89; 16]];
+        let container = |digest: [u8; 16]| [b"DXBC".as_slice(), &digest].concat();
+        assert!(super::indexed_cache_variants(&container([0x24; 16]), &selected).is_empty());
+        assert_eq!(super::indexed_cache_variants(&container(selected[0]), &selected), &selected);
+        assert_eq!(super::indexed_cache_variants(&container(selected[1]), &selected), &selected);
+        assert_eq!(super::indexed_cache_variants(b"DXBC", &selected), &selected);
+        assert!(super::indexed_cache_variants(&container([0x24; 16]), &[]).is_empty());
     }
 }

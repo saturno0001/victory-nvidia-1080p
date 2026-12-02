@@ -847,16 +847,21 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Returns the slots in recording order, checking the heap instance for
+/// each run. Consecutive ranges from the same heap can share its lock.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n);
+pub(crate) fn release_dynamic(slots: &[(usize, u64, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    let batch = crate::asked_for!("VICTORY_DESCRIPTOR_RELEASE_BATCH");
+    for run in slots.chunk_by(|a, b| batch && a.0 == b.0 && a.1 == b.1) {
+        let (heap, id, _, _) = run[0];
+        with_heap(heap, |heap| {
+            if let Some(Some(host)) = heap.host.get() {
+                host.release(id, run.iter().map(|&(_, _, first, count)| (first, count)));
+            }
+        });
     }
 }
 
@@ -936,7 +941,39 @@ pub(crate) struct RtvRecord {
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
+/// The CPU view bound by a list, independent of the descriptor slot's lifetime.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct TargetSnapshot {
+    tag: u32,
+    described: u32,
+    resource: usize,
+    desc: [u32; 6],
+}
+
+#[cfg(windows)]
+impl TargetSnapshot {
+    pub(crate) fn view(self) -> RtvRecord {
+        RtvRecord {
+            tag: self.tag,
+            described: self.described,
+            resource: self.resource as This,
+            desc: self.desc,
+        }
+    }
+}
+
 impl RtvRecord {
+    #[cfg(windows)]
+    pub(crate) fn snapshot(self) -> TargetSnapshot {
+        TargetSnapshot {
+            tag: self.tag,
+            described: self.described,
+            resource: self.resource as usize,
+            desc: self.desc,
+        }
+    }
+
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
     #[cfg(windows)]

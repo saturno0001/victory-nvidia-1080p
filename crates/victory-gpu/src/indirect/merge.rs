@@ -52,6 +52,75 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// State that the title can change between indirect executions.
+#[derive(Clone, Copy)]
+pub(crate) enum Binding {
+    Pipeline,
+    Heaps,
+    Table,
+    RootView,
+    Vertices,
+    Index,
+    Constants,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(crate) struct BindingChanges(u8);
+
+#[cfg(feature = "diagnostics")]
+impl BindingChanges {
+    const LABELS: [&str; 7] = ["pipeline", "heaps", "table", "root_view", "vertices", "index", "constants"];
+
+    pub(crate) fn note(&mut self, binding: Binding) {
+        self.0 |= 1 << binding as u8;
+    }
+
+    fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
+        Self::LABELS.into_iter().enumerate().filter_map(|(bit, label)| (self.0 & (1 << bit) != 0).then_some(label))
+    }
+
+    fn index(&self) -> usize {
+        usize::from(self.0)
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self(index as u8)
+    }
+
+    pub(crate) fn measure(&self, verdict: Verdict) {
+        if verdict == Verdict::Rebound && binding_census() {
+            BINDING_COUNTS[self.index()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn binding_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_BINDING_CENSUS"))
+}
+
+#[cfg(feature = "diagnostics")]
+static BINDING_COUNTS: [AtomicU64; 1 << BindingChanges::LABELS.len()] =
+    [const { AtomicU64::new(0) }; 1 << BindingChanges::LABELS.len()];
+
+#[cfg(feature = "diagnostics")]
+fn binding_line(frames: f64) {
+    if !binding_census() {
+        return;
+    }
+    for (index, count) in BINDING_COUNTS.iter().enumerate() {
+        let count = count.swap(0, Ordering::Relaxed);
+        if count == 0 {
+            continue;
+        }
+        let change = BindingChanges::from_index(index);
+        let causes = if index == 0 { "unattributed".to_string() } else { change.labels().collect::<Vec<_>>().join("+") };
+        tracing::info!(%causes, count, frames, "indirect binding census");
+    }
+}
+
 /// An indirect execution as the joining weighs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Call {
@@ -251,6 +320,8 @@ pub(crate) fn line(frames: f64) {
          root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
         if on() { "on" } else { "off" }
     );
+    #[cfg(feature = "diagnostics")]
+    binding_line(frames);
 }
 
 #[cfg(test)]
@@ -342,6 +413,22 @@ mod tests {
         let mut run = Run::of(&call(3, 0), 7);
         run.join(&call(3, 1), 7);
         assert_eq!(verdict(Some(&run), &call(3, 2)), Verdict::Joins);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn indirect_binding_census_keeps_coincident_changes() {
+        use super::{Binding, BindingChanges};
+
+        let mut changes = BindingChanges::default();
+        changes.note(Binding::RootView);
+        changes.note(Binding::Table);
+        changes.note(Binding::RootView);
+        assert_eq!(changes.labels().collect::<Vec<_>>(), ["table", "root_view"]);
+        assert_eq!(changes.index(), BindingChanges::from_index(changes.index()).index());
+        changes.note(Binding::Constants);
+        assert_eq!(changes.labels().collect::<Vec<_>>(), ["table", "root_view", "constants"]);
+        assert!(BindingChanges::default().labels().next().is_none());
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //!
 //! What the records charge the list's budget is as for records clamped
 //! alone, times the executions that read them.
+//! `VICTORY_INDIRECT_BATCH_LIGHT=1` skips mesh and budget log counters.
+//! `VICTORY_INDIRECT_BATCH_SINGLE=1` handles a one-job table without group synchronization.
+//! `VICTORY_INDIRECT_BATCH_SIZED=1` dispatches only enough groups for the completed table.
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -19,6 +22,9 @@ use crate::host::transition;
 
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
+/// Keep in sync with the HLSL thread group size.
+const THREADS: u32 = 64;
+const DISPATCH_OFFSET: u64 = size_of::<u32>() as u64;
 /// The bytes of its table in upload memory: the count, then the jobs.
 /// Packed mesh constants grow from the end toward the last job.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
@@ -38,7 +44,7 @@ ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
+// The count, 12 bytes for optional dispatch arguments, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; the
 // offset of five mesh constants in jobs, or zero for unmodified signatures.
@@ -57,6 +63,42 @@ uint load(uint source, uint at) {
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
 }
+void store_record(uint4 job, uint kind, uint words, uint record[5], bool fit) {
+    if (!fit) {
+        record[0] = 0;
+        record[1] = 0;
+        if (kind > 1) {
+            record[2] = 0;
+        }
+    }
+    uint dst = job.z;
+    if (job.w != 0) {
+        dst_args.Store4(dst, jobs.Load4(job.w));
+        dst_args.Store(dst + 16, jobs.Load(job.w + 16));
+        dst += 20;
+    }
+    for (uint s = 0; s < words; s++) {
+        dst_args.Store(dst + s * 4, record[s]);
+    }
+}
+#if BATCH_SINGLE
+bool reserve_one(uint cost) {
+    if (cost == 0) return true;
+    uint before;
+    budget.InterlockedOr(0, 0, before);
+    [allow_uav_condition]
+    while (before < BUDGET) {
+        bool fit = cost <= BUDGET - before;
+        if (!fit && !REST) return false;
+        uint after = fit ? before + cost : BUDGET;
+        uint seen;
+        budget.InterlockedCompareExchange(0, before, after, seen);
+        if (seen == before) return fit;
+        before = seen;
+    }
+    return false;
+}
+#endif
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
@@ -76,10 +118,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -118,13 +156,40 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
         }
         cost *= job.x >> 16;
     }
+#if BATCH_SINGLE
+    // A one-job table has only one writer and no shared data to synchronize.
+    [branch] if (count == 1) {
+        if (active) {
+            bool fit = reserve_one(cost);
+#if !BATCH_LIGHT
+            uint told;
+            if (!fit) budget.InterlockedAdd(12, 1, told);
+            if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, told);
+            if (asked > 0) {
+                budget.InterlockedMax(4, asked, told);
+                budget.InterlockedAdd(8, min(asked, 1u << 24), told);
+            }
+#endif
+            store_record(job, kind, words, record, fit);
+        }
+        return;
+    }
+#endif
+#if !BATCH_LIGHT
+    if (gi == 0) {
+        largest_asked = 0;
+        all_asked = 0;
+    }
+#endif
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#if !BATCH_LIGHT
     if (active && kind > 2) {
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
         uint before;
@@ -185,6 +250,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
             fits[k] = fit;
         }
 #endif
+#if !BATCH_LIGHT
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
         uint told;
@@ -194,32 +260,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group :
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
+#if !BATCH_LIGHT
     if (gi == 0 && n > 0 && all_asked > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
     }
+#endif
     if (!active) {
         return;
     }
-    if (fits[gi] == 0) {
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
-        }
-    }
-    uint dst = job.z;
-    if (job.w != 0) {
-        dst_args.Store4(dst, jobs.Load4(job.w));
-        dst_args.Store(dst + 16, jobs.Load(job.w + 16));
-        dst += 20;
-    }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(dst + s * 4, record[s]);
-    }
+    store_record(job, kind, words, record, fits[gi] != 0);
 }
 "#;
 
@@ -246,6 +300,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
+    /// Whether the three dispatch arguments in the header are read by the GPU.
+    sized_dispatch: bool,
     /// The start of the constants written from the end of the table.
     payload_start: u32,
     /// The job of a record (source, offset, kind).
@@ -276,6 +332,14 @@ impl Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
         Table { at: at as usize, base, sources, payload_start: TABLE as u32, ..Table::default() }
+    }
+
+    /// Enable the dispatch header before appending the jobs for this list.
+    pub(super) fn track_dispatch_size(&mut self) {
+        assert!(self.at != 0 && self.times.is_empty());
+        // SAFETY: the three words follow the count in the mapped table header.
+        unsafe { ((self.at as *mut u8).add(DISPATCH_OFFSET as usize) as *mut [u32; 3]).write_volatile([0, 1, 1]) };
+        self.sized_dispatch = true;
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -338,10 +402,30 @@ impl Table {
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
             to.add(3).write_volatile(payload);
+            if self.sized_dispatch && i.is_multiple_of(THREADS) {
+                table.add(1).write_volatile(i / THREADS + 1);
+            }
             table.write_volatile(i + 1);
         }
         Some(i)
     }
+}
+
+pub(super) fn make_dispatch_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12CommandSignature> {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        ..Default::default()
+    };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &argument,
+        NodeMask: 0,
+    };
+    let mut signature = None;
+    // SAFETY: the argument lives through creation, and only dispatch dimensions are indirect.
+    unsafe { device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature)? };
+    signature.ok_or_else(windows::core::Error::empty)
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
@@ -355,6 +439,7 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
 ) {
     let after = transition(
         dst,
@@ -376,7 +461,12 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        if let Some((signature, table, offset)) = dispatch {
+            // The mapped upload table stays in GENERIC_READ. The CPU finishes its header before submission.
+            l.ExecuteIndirect(signature, 1, table, offset + DISPATCH_OFFSET, None, 0);
+        } else {
+            l.Dispatch(JOBS.div_ceil(THREADS), 1, 1);
+        }
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);

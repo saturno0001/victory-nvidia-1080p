@@ -1481,6 +1481,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -1493,7 +1501,13 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -3714,8 +3728,9 @@ impl<'a> Lower<'a> {
         }).collect()
     }
 
-    /// Reuse a single address translation when a run stays within one page.
-    /// Otherwise each load still resolves its original address separately.
+    /// Reuse the address translation and read up to four dwords per call
+    /// when a contiguous run fits one page. Across pages use the original
+    /// loads, including the original start address of each multi-dword read.
     fn load_flat_run(&mut self, b: usize, i: usize, lo: V, hi: V, guard: Option<V>) -> Option<Vec<V>> {
         if let Some(values) = self.flat_run_results.remove(&(b, i)) {
             return Some(values);
@@ -3747,11 +3762,9 @@ impl<'a> Lower<'a> {
 
         self.cur = fast;
         let (handle, byte) = self.memory(lo, hi, guard, false);
-        let common: Vec<_> = reads.iter().map(|&(delta, width)| {
-            let delta = self.s.m.i32(delta as u32);
-            let at = self.s.m.bin(self.cur, Bin::Add, byte, delta);
-            self.flat_dwords(handle, at, width)
-        }).collect();
+        // The page test above bounds byte + span. Within that page there
+        // is no wrapping or change of view between the original addresses.
+        let mut common = self.raw_dwords(handle, byte, span / 4).into_iter();
         let fast_end = self.cur;
         self.s.m.terminate(fast_end, Term::Br(join));
 
@@ -3766,8 +3779,9 @@ impl<'a> Lower<'a> {
 
         self.cur = join;
         self.page_there = None;
-        for (j, (common, separate)) in common.into_iter().zip(separate).enumerate() {
-            let values = common.into_iter().zip(separate).map(|(fast, slow)| {
+        for (j, separate) in separate.into_iter().enumerate() {
+            let width = separate.len();
+            let values = common.by_ref().take(width).zip(separate).map(|(fast, slow)| {
                 let phi = self.s.m.phi(join, self.s.t.i32);
                 self.s.m.set_phi(phi, vec![(fast, fast_end), (slow, slow_end)]);
                 phi
@@ -4486,20 +4500,31 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // With the hardware's zero kept, +0 exactly where a factor is 0:
+            // asked of the factors, not of the product (a product of two
+            // numbers that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -6990,10 +7015,10 @@ impl<'a> Lower<'a> {
 
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
     /// read in the current block by one call for every four of them
-    /// ([`Self::wide_loads`]). They are the dwords of ONE console load,
-    /// which the console reads as one (address plus 4, 8, ... without
-    /// wrapping at 32 bits): the same bytes as a call a dword reads. Loads
-    /// of different console instructions are never joined: the program
+    /// ([`Self::wide_loads`]). The caller proves that the dwords are
+    /// contiguous in one view and their offsets do not wrap, as for one
+    /// console load or a run known to fit one page. Independent loads
+    /// without that proof cannot be joined: the program
     /// computes their offsets in 32-bit registers, and `x - 4` and `x` at
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
@@ -9737,6 +9762,12 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
+                if self.s.mesh.is_some() && guard.is_none()
+                    && super::shader_opt() & super::bitcode::opt::MESH_LANE != 0
+                    && self.s.m.group_uniform_integer(a, 4)
+                {
+                    return int(self, a);
+                }
                 let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
@@ -11095,7 +11126,8 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
-                let below = if name == "v_mbcnt_lo_u32_b32" {
+                let low_half = name == "v_mbcnt_lo_u32_b32";
+                let below = if low_half {
                     lane
                 } else {
                     let (k32, z) = (k(self, 32), k(self, 0));
@@ -11105,6 +11137,19 @@ impl<'a> Lower<'a> {
                 };
                 // (1 << below) - 1, all ones from 32 on.
                 let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
+                if self.s.mesh.is_some() && a == ones
+                    && super::shader_opt() & super::bitcode::opt::MESH_LANE != 0
+                {
+                    // Every bit is set. The high half's count is at most 31
+                    // for a console lane, and the low half saturates at 32.
+                    let n = if low_half {
+                        let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                        self.s.m.select(c, full, k32, below)
+                    } else {
+                        below
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                }
                 let sh = m31(self, below);
                 let m = self.s.m.bin(c, Bin::Shl, one, sh);
                 let m = self.s.m.bin(c, Bin::Sub, m, one);

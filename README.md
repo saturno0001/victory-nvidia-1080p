@@ -1,8 +1,18 @@
 # VIctory-NVIDIA 1080p
 
-## Versão de teste com texturas recuperadas na casa
+## Atualização de 1º de dezembro de 2026
 
-[Baixar o ZIP para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-texturas-20261130)
+[Baixar a build para Windows](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-buffers-20261201)
+
+- A tradução preserva os alvos de cor e profundidade originais quando uma lista de comandos é retomada.
+- A preparação dos alvos usa memória na pilha para as listas temporárias de até oito alvos.
+- As verificações de escritas pendentes da GPU evitam a trava quando a lista está vazia.
+
+A build abriu localmente na RTX 5060 de 8 GB com o cache de pipelines reaproveitado. O perfil continua em 1080p com DLSS Qualidade e geração de quadros desligada. As medições abaixo correspondem às versões indicadas. A meta continua em 30 FPS estáveis.
+
+## Versão anterior com texturas recuperadas na casa
+
+[Baixar a versão das texturas da casa](https://github.com/saturno0001/victory-nvidia-1080p/releases/tag/rtx5060-texturas-20261130)
 
 Extraia o ZIP em uma pasta nova. Execute `Get-NVIDIA-DLSS.cmd` uma vez. Clique duas vezes em `Jogar VIctory.cmd`, escolha Qualidade, Equilibrado, Desempenho, DLAA ou Desligado e indique a pasta da sua cópia do jogo.
 

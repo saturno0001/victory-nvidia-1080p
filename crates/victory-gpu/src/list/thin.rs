@@ -37,6 +37,10 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+#[cfg(feature = "diagnostics")]
+mod barrier_sample;
+mod texture_barrier;
+
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
@@ -64,6 +68,7 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    last_barrier_end: usize,
     closed: bool,
     submitted: bool,
 }
@@ -84,6 +89,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_barrier_end = 0;
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -104,6 +110,24 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
             self.hand_over();
+        }
+    }
+
+    fn put_barrier_groups(&mut self, count: u32, coalesce: bool) {
+        if coalesce {
+            if count == 0 {
+                return;
+            }
+            // The backend translates every nonempty group to the same global UAV wait.
+            if self.last_barrier_end != 0 && self.last_barrier_end == self.words.len() {
+                #[cfg(feature = "diagnostics")]
+                GROUPS_COALESCED.fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        self.put(BARRIER_GROUPS, &[u64::from(count)]);
+        if coalesce {
+            self.last_barrier_end = self.words.len();
         }
     }
 
@@ -136,6 +160,7 @@ impl Front {
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        self.last_barrier_end = 0;
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -171,6 +196,18 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+static GROUPS_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_texture_shape_matches() -> u64 {
+    texture_barrier::take_shape_matches()
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_groups_coalesced() -> u64 {
+    GROUPS_COALESCED.swap(0, Relaxed)
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -569,8 +606,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(feature = "diagnostics")]
+    barrier_sample::record(count, groups);
+    let front = front(this);
+    if count == 1 && !groups.is_null() && crate::asked_for!("VICTORY_TEXTURE_BARRIER_SCOPE")
+        && let Some((words, len)) = texture_barrier::args(groups)
+    {
+        front.put(BARRIER_GROUPS, &words[..len]);
+        return;
+    }
+    front.put_barrier_groups(count, crate::asked_for!("VICTORY_COALESCE_BARRIER_GROUPS"));
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -750,7 +796,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => super::record_group_wait(list, n as u32, &w[1..]),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -992,6 +1038,33 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    #[test]
+    fn adjacent_barrier_groups_keep_only_one_wait() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        let barrier = BARRIER_GROUPS | 1 << 16;
+        f.put_barrier_groups(1, true);
+        f.put_barrier_groups(0, true);
+        f.put_barrier_groups(3, true);
+        assert_eq!(f.words, [barrier, 1]);
+
+        f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, 0, 0]);
+        f.put_barrier_groups(1, true);
+        assert_eq!(f.words.len(), 10);
+        assert_eq!(&f.words[8..], &[barrier, 1]);
+
+        f.leave();
+        f.begin(0, std::ptr::null_mut());
+        f.put_barrier_groups(2, true);
+        assert_eq!(&f.words[2..], &[barrier, 2]);
+
+        f.leave();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put_barrier_groups(2, false);
+        f.put_barrier_groups(2, false);
+        assert_eq!(f.words, [barrier, 2, barrier, 2]);
     }
 
     /// Work of ours written down in a stream is taken out of it once: run

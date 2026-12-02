@@ -105,6 +105,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64
     );
+    if asked.switches.iter().any(|switch| switch == "VICTORY_COALESCE_BARRIER_GROUPS") {
+        tracing::info!(phase = p.number, coalesced = crate::list::thin::take_groups_coalesced(), "consecutive barrier groups coalesced");
+    }
+    if asked.switches.iter().any(|switch| switch == "VICTORY_TEXTURE_BARRIER_SCOPE") {
+        tracing::info!(phase = p.number, candidates = crate::list::thin::take_texture_shape_matches(),
+            scoped = crate::list::take_groups_scoped(), "texture UAV barrier groups scoped");
+    }
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }

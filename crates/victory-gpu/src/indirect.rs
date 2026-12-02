@@ -365,13 +365,19 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
 }
 
@@ -387,12 +393,16 @@ fn rest() -> u32 {
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let fast = source == batch::SOURCE && crate::switch::on("VICTORY_INDIRECT_BATCH_FAST");
-    make_from_with_batch(device, source, fast)
+    let light = source == batch::SOURCE && crate::switch::on("VICTORY_INDIRECT_BATCH_LIGHT");
+    let single = source == batch::SOURCE && crate::switch::on("VICTORY_INDIRECT_BATCH_SINGLE");
+    make_from_with_batch(device, source, fast, light, single)
 }
 
-fn make_from_with_batch(device: &ID3D12Device, source: &str, fast: bool) -> windows::core::Result<Clamp> {
-    let batch_fast = u32::from(fast);
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define BATCH_FAST {batch_fast}\n{source}", widest(amd(device)), rest());
+fn make_from_with_batch(device: &ID3D12Device, source: &str, fast: bool, light: bool, single: bool) -> windows::core::Result<Clamp> {
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define BATCH_FAST {}\n#define BATCH_LIGHT {}\n#define BATCH_SINGLE {}\n{source}",
+        widest(amd(device)), rest(), u32::from(fast), u32::from(light), u32::from(single),
+    );
     let bytes = crate::auxiliary::compile(source, s!("clamp"), s!("main"), s!("cs_5_1"))?;
     // SAFETY: the bytecode lives through the calls and holds the root signature.
     unsafe {
@@ -628,14 +638,18 @@ fn record_clamp(
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     use std::sync::OnceLock;
-    static CLAMPS: [OnceLock<Option<Clamp>>; 2] = [const { OnceLock::new() }; 2];
+    static CLAMPS: [OnceLock<Option<Clamp>>; 8] = [const { OnceLock::new() }; 8];
     let fast = crate::asked_for!("VICTORY_INDIRECT_BATCH_FAST");
-    CLAMPS[usize::from(fast)]
+    let light = crate::asked_for!("VICTORY_INDIRECT_BATCH_LIGHT");
+    let single = crate::asked_for!("VICTORY_INDIRECT_BATCH_SINGLE");
+    let variant = usize::from(fast) | usize::from(light) << 1 | usize::from(single) << 2;
+    CLAMPS[variant]
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from_with_batch(&h.device, batch::SOURCE, fast));
+            let made = host().ok_or_else(windows::core::Error::empty)
+                .and_then(|h| make_from_with_batch(&h.device, batch::SOURCE, fast, light, single));
             match made {
                 Ok(c) => {
-                    tracing::info!(fast, "batched argument clamp compiled");
+                    tracing::info!(fast, light, single, "batched argument clamp compiled");
                     Some(c)
                 }
                 Err(e) => {
@@ -660,7 +674,24 @@ pub(crate) fn open_batch(
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (table_buffer, table_offset, at) = list.scratch_at(batch::TABLE)?;
+    // SAFETY: the scratch allocation is held by the list through completion.
+    let jobs = (unsafe { table_buffer.GetGPUVirtualAddress() }) + table_offset;
+    static SIZED: std::sync::OnceLock<Option<ID3D12CommandSignature>> = std::sync::OnceLock::new();
+    let signature = if crate::asked_for!("VICTORY_INDIRECT_BATCH_SIZED") {
+        SIZED.get_or_init(|| match batch::make_dispatch_signature(&host()?.device) {
+            Ok(signature) => {
+                tracing::info!("argument clamp batch dispatch uses the recorded group count");
+                Some(signature)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "sized argument clamp unavailable; using fixed dispatch dimensions");
+                None
+            }
+        }).as_ref()
+    } else {
+        None
+    };
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
@@ -694,14 +725,18 @@ pub(crate) fn open_batch(
     if measured {
         list.note_op(|| "indirect_clamp batch".to_owned());
     }
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    // SAFETY: the mapped table is owned by this list and stays live through completion.
+    let mut table = unsafe { batch::Table::new(at, base, ids) };
+    let dispatch = signature.map(|signature| {
+        table.track_dispatch_size();
+        (signature, &table_buffer, table_offset)
+    });
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, dispatch);
     #[cfg(feature = "diagnostics")]
     if measured {
         list.note_op(|| "after_clamp batch".to_owned());
     }
-    // SAFETY: the list's own upload memory of that many bytes, 256-byte
-    // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    Some((table, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3205,7 +3240,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, None);
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
@@ -3306,10 +3341,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, result, _) = gpu.shared_buffer(BYTES);
             let (_table, table, table_gpu) = gpu.shared_buffer(batch::TABLE);
             let dst = gpu.default_uav(BYTES);
-            for fast in [0, 1] {
-                let shader = format!("#undef BATCH_FAST\n#define BATCH_FAST {fast}\n{}", batch::SOURCE);
-                let pass = make_from(&gpu.device, &shader).expect("the batched clamp must compile");
-                for (initial, expected) in [(0, [7, 1, 1]), (1 << 27, [0, 0, 0])] {
+            for variant in 0..8 {
+                let pass = make_from_with_batch(&gpu.device, batch::SOURCE, variant & 1 != 0, variant & 2 != 0, variant & 4 != 0)
+                    .expect("the batched clamp must compile");
+                for (initial, expected, only_packed) in [
+                    (0, [7, 1, 1], false), (1 << 27, [0, 0, 0], false),
+                    (0, [7, 1, 1], true), (1 << 27, [0, 0, 0], true),
+                ] {
                     // SAFETY: the inputs are idle and the mapped ranges fit their buffers.
                     unsafe {
                         source.cast::<[u32; 3]>().write_volatile([7, 3, 2]);
@@ -3317,25 +3355,34 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         std::ptr::write_bytes(budget, 0, 256);
                         budget.cast::<u32>().write_volatile(initial);
                         let mut table = batch::Table::new(table, 0, [1, 0, 0, 0]);
-                        assert_eq!(table.place(1, 0, 10), Some(0));
+                        if !only_packed {
+                            assert_eq!(table.place(1, 0, 10), Some(0));
+                        }
                         let (at, payload) = table.place_mesh(1, 0).unwrap();
-                        assert_eq!(at, 32);
+                        assert_eq!(at, if only_packed { 0 } else { 32 });
                         payload.write(WORDS);
-                        let (at, payload) = table.place_mesh(1, 32).unwrap();
-                        assert_eq!(at, 64);
-                        payload.write([42; 5]);
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [source_gpu; 4], table_gpu);
+                        if !only_packed {
+                            let (at, payload) = table.place_mesh(1, 32).unwrap();
+                            assert_eq!(at, 64);
+                            payload.write([42; 5]);
+                        }
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [source_gpu; 4], table_gpu, None);
                         gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         gpu.list.CopyBufferRegion(&back, 0, &dst, 0, BYTES);
                         gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                     }
                     gpu.submit_and_wait();
-                    // SAFETY: the fence completed and the readback contains three slots.
+                    // SAFETY: the fence completed and the readback has room for three slots.
                     let result = unsafe { std::slice::from_raw_parts(result.cast::<u32>(), 24) };
-                    assert_eq!(result[..3], expected);
-                    assert_eq!(result[8..13], WORDS);
-                    assert_eq!(result[13..16], expected);
-                    assert_eq!(result[16..24], [42, 42, 42, 42, 42, 0, 0, 0]);
+                    if only_packed {
+                        assert_eq!(result[..5], WORDS);
+                        assert_eq!(result[5..8], expected);
+                    } else {
+                        assert_eq!(result[..3], expected);
+                        assert_eq!(result[8..13], WORDS);
+                        assert_eq!(result[13..16], expected);
+                        assert_eq!(result[16..24], [42, 42, 42, 42, 42, 0, 0, 0]);
+                    }
                 }
             }
         }
@@ -3391,7 +3438,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu, None);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
@@ -3418,8 +3465,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let budget: Vec<u32> = (0..3).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
                 seen.push((read(back_ptr), budget));
             }
-            // (A mesh record that asks for nothing notes nothing.)
-            assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            // The batched light path keeps the budget and omits the log counters.
+            let mut expected_budget = seen[0].1.clone();
+            if crate::switch::on("VICTORY_INDIRECT_BATCH_LIGHT") {
+                expected_budget[1..].fill(0);
+            }
+            assert_eq!(seen[0].0, seen[1].0, "record {i} of kind {kind}: {:?}", records[i].1);
+            assert_eq!(expected_budget, seen[1].1, "budget of record {i}");
         }
     }
 
@@ -3439,7 +3491,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, None);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3488,9 +3540,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (_src, source, source_gpu) = gpu.shared_buffer(COPY_BYTES);
             let (_budget, budget, budget_gpu) = gpu.shared_buffer(256);
             let (back, result, _) = gpu.shared_buffer(COPY_BYTES);
-            let (_table, table, table_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (table_buffer, table, table_gpu) = gpu.shared_buffer(batch::TABLE);
+            let (sentinel, data, _) = gpu.shared_buffer(COPY_BYTES);
+            // SAFETY: the mapped buffer holds exactly these bytes and hasn't been submitted.
+            unsafe { std::ptr::write_bytes(data, 0xd3, COPY_BYTES as usize) };
             let dst = gpu.default_uav(COPY_BYTES);
             let kinds = [0, 1, 2, 10];
+            let dispatch = batch::make_dispatch_signature(&gpu.device).expect("dispatch signature");
             for i in 0..batch::JOBS as usize {
                 let first = if i == 0 { 1 << 22 } else { 1 };
                 // SAFETY: each input record lies within its mapped slot.
@@ -3501,21 +3557,39 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
             }
             for rest in [0, 1] {
-                let passes = [0, 1].map(|fast| {
-                    let source = format!("#undef BATCH_FAST\n#define BATCH_FAST {fast}\n#undef REST\n#define REST {rest}\n{}", batch::SOURCE);
-                    make_from(&gpu.device, &source).expect("the batched clamp must compile")
+                let variants: [(bool, bool, bool); 8] = std::array::from_fn(|i| {
+                    (i & 1 != 0, i & 2 != 0, i & 4 != 0)
                 });
-                for (count, initial) in [(0, 0), (1, 0), (7, BUDGET - 16), (63, 0), (64, 0), (65, BUDGET), (127, 0), (256, 0)] {
-                    let mut run = |pass: &Clamp| {
+                let source = format!("#undef REST\n#define REST {rest}\n{}", batch::SOURCE);
+                let passes = variants.map(|(fast, light, single)| {
+                    make_from_with_batch(&gpu.device, &source, fast, light, single)
+                        .expect("the batched clamp must compile")
+                });
+                for (count, initial, first_kind, repeats) in [
+                    (0, 0, 0, 1), (1, 0, 0, 1), (1, BUDGET, 0, 1), (1, BUDGET - 16, 0, 2),
+                    (1, 0, 1, 31), (1, 0, 2, 1), (1, 0, 3, 3), (7, BUDGET - 16, 0, 1),
+                    (63, 0, 0, 1), (64, 0, 0, 1), (65, 0, 0, 1), (65, BUDGET, 0, 1), (127, 0, 0, 1), (256, 0, 0, 1),
+                ] {
+                    let kind_at = |i: usize| kinds[(i + first_kind) % kinds.len()];
+                    let mut run = |pass: &Clamp, sized: bool| {
                         // SAFETY: the mapped inputs are idle until the list runs.
                         unsafe {
                             std::ptr::write_bytes(budget, 0, 256);
                             budget.cast::<u32>().write_volatile(initial);
                             let mut table = batch::Table::new(table, 0, [1, 0, 0, 0]);
-                            for i in 0..count {
-                                assert_eq!(table.place(1, i as u64 * 32, kinds[i % kinds.len()]), Some(i as u64 * 32));
+                            if sized {
+                                table.track_dispatch_size();
                             }
-                            batch::record(pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [source_gpu; 4], table_gpu);
+                            for i in 0..count {
+                                assert_eq!(table.place(1, i as u64 * 32, kind_at(i)), Some(i as u64 * 32));
+                            }
+                            for _ in 1..repeats {
+                                assert_eq!(table.place(1, 0, kind_at(0)), Some(0));
+                            }
+                            gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                            gpu.list.CopyBufferRegion(&dst, 0, &sentinel, 0, COPY_BYTES);
+                            batch::record(pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COPY_DEST), budget_gpu, [source_gpu; 4], table_gpu,
+                                sized.then_some((&dispatch, &table_buffer, 0)));
                             gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                             gpu.list.CopyBufferRegion(&back, 0, &dst, 0, COPY_BYTES);
                             gpu.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
@@ -3525,19 +3599,29 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         // are in the mapped buffers.
                         unsafe {
                             let records: Vec<Vec<u32>> = (0..count).map(|i| {
-                                let words = batch::words(kinds[i % kinds.len()]).unwrap() as usize;
+                                let words = batch::words(kind_at(i)).unwrap() as usize;
                                 std::slice::from_raw_parts(result.cast::<u32>().add(i * 8), words).to_vec()
                             }).collect();
                             let counters: [u32; 5] = std::array::from_fn(|i| budget.cast::<u32>().add(i).read_volatile());
                             (records, counters)
                         }
                     };
-                    let expected = run(&passes[0]);
-                    let actual = run(&passes[1]);
-                    assert_eq!(actual, expected, "count {count}, budget {initial}, rest {rest}, WARP {software}");
-                    if initial == BUDGET - 16 {
-                        assert_eq!(actual.0[0][0], 0);
-                        assert_eq!(actual.0[1][0], u32::from(rest == 0));
+                    let expected = run(&passes[0], false);
+                    for ((fast, light, single), pass) in variants.into_iter().zip(&passes) {
+                        let mut expected_counters = expected.1;
+                        if light {
+                            expected_counters[1..].fill(0);
+                        }
+                        let case = format!("count {count}, budget {initial}, rest {rest}, fast {fast}, light {light}, single {single}, WARP {software}");
+                        for sized in [false, true] {
+                            let (records, counters) = run(pass, sized);
+                            assert_eq!(records, expected.0, "records: {case}, sized {sized}");
+                            assert_eq!(counters, expected_counters, "counters: {case}, sized {sized}");
+                        }
+                    }
+                    if count == 7 && initial == BUDGET - 16 {
+                        assert_eq!(expected.0[0][0], 0);
+                        assert_eq!(expected.0[1][0], u32::from(rest == 0));
                     }
                 }
             }
@@ -3725,7 +3809,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let hits = gpu.default_uav(256);
         // SAFETY: live buffers.
         let (budget_gpu, hits_gpu) = unsafe { (budget.GetGPUVirtualAddress(), hits.GetGPUVirtualAddress()) };
-        let (_tables, tables_ptr, tables_gpu) = gpu.shared_buffer(batch::TABLE * 2400);
+        let (tables, tables_ptr, tables_gpu) = gpu.shared_buffer(batch::TABLE * 2400);
+        let signature = crate::switch::on("VICTORY_INDIRECT_BATCH_SIZED").then(|| {
+            batch::make_dispatch_signature(&gpu.device).expect("dispatch signature")
+        });
         let dst = gpu.default_uav(4 << 20);
         for run in [0u32, 2355 / 49, 5, 1] {
             let mut best = f64::MAX;
@@ -3737,12 +3824,22 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
+                        let dispatch = signature.as_ref().map(|signature| (signature, &tables, k));
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k, dispatch);
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
+                        if dispatch.is_some() {
+                            table.track_dispatch_size();
+                        }
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-                    let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };
+                    let at = if run == 0 {
+                        0
+                    } else {
+                        // Both record kinds fit the worker's three argument words.
+                        let kind = if i.is_multiple_of(2) { 2 } else { 10 };
+                        table.place(1, u64::from(i % 2048) * 32, kind).unwrap()
+                    };
                     // SAFETY: an open list; live buffers.
                     unsafe {
                         if run == 0 || i % run == 0 {

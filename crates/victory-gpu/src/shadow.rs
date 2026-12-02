@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod pending;
+use pending::PendingWrites;
+
 struct Copied {
     /// The latest write-watch asking after which each page was copied.
     pages: Vec<u64>,
@@ -68,7 +71,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: PendingWrites,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -877,8 +880,9 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy = shadow.pending.read(|ranges| {
+            ranges.iter().copied().filter(|&(a, b)| a < to && b > from).collect()
+        });
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -3414,6 +3418,11 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether this copy is tracked by the view guards.
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -3474,7 +3483,7 @@ impl Shadow {
             len,
             copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
             watched: AtomicU8::new(0),
-            pending: Mutex::default(),
+            pending: PendingWrites::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3572,7 +3581,7 @@ impl Shadow {
             return;
         }
         let range = (address, address + len);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.edit();
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -3893,7 +3902,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.edit();
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
@@ -3957,13 +3966,13 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.pending.is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.pending.overlaps(from, to)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3983,14 +3992,10 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        let busy: Vec<(usize, usize)> = self.pending.read(|ranges| {
+            ranges.iter().filter(|&&(a, e)| a < to && e > from)
+                .map(|&(a, e)| (a.max(from), e.min(to))).collect()
+        });
         if busy.is_empty() {
             return false;
         }
@@ -4027,14 +4032,10 @@ impl Shadow {
         if from >= to {
             return false;
         }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
+        let busy: Vec<(usize, usize)> = self.pending.read(|ranges| {
+            ranges.iter().filter(|&&(a, e)| a < to && e > from)
+                .map(|&(a, e)| (a.max(from), e.min(to))).collect()
+        });
         if busy.is_empty() {
             return false;
         }
@@ -4220,14 +4221,9 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = self.pending.read(|ranges| {
+            ranges.iter().copied().filter(|&(a, e)| a < to && e > from).collect()
+        });
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4279,7 +4275,7 @@ impl Shadow {
             return None;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.pending.overlaps(from, to) {
             return None;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5198,7 +5194,7 @@ mod land_tests {
         let Some(shadow) = copy_of(title, LEN) else {
             return; // no host GPU
         };
-        shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.pending.edit().push((title, title + LEN));
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5423,9 +5419,9 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
 /// windows (4.5 GB) let go in two minutes against 393 in a whole run.
 pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    // With whole windows (the default) there is one window to a cell and
-    // nothing to choose: exactly `find`.
-    if !fine() {
+    // A whole-window copy can cover several cells. Only search for those
+    // larger copies when explicitly enabled.
+    if !fine() && !crate::asked_for!("VICTORY_WINDOW_REUSE_COVERING") {
         return find(address, len);
     }
     lookup(address, len, true)
@@ -5700,6 +5696,23 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
         .max_by_key(|&(start, bytes)| (bytes, std::cmp::Reverse(start)))
 }
 
+/// A list binds and refreshes the copy it receives, so an existing copy
+/// can cover its whole range even if the copy starts in a previous cell.
+fn reuse_covering_window<T>(
+    windows: &BTreeMap<(u64, u64), T>,
+    named: (u64, u64),
+    address: u64,
+    end: u64,
+) -> (u64, u64) {
+    if windows.contains_key(&named) {
+        return named;
+    }
+    // Look at nearby starts only. Failing to find one falls back to the
+    // ordinary window and does not change what bytes are available.
+    let nearby = windows.range(..=(address, u64::MAX)).rev().take(32).map(|(span, _)| *span);
+    holder(nearby, address, end).unwrap_or(named)
+}
+
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
 /// tails): only then is there more than one window to choose from.
 fn fine() -> bool {
@@ -5712,6 +5725,10 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
+    let reuses = COVERING_WINDOW_REUSES.load(Ordering::Relaxed);
+    if reuses != 0 {
+        tracing::info!(reuses, "list window requests reused existing backing");
+    }
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
@@ -5816,12 +5833,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+#[cfg(feature = "diagnostics")]
+static COVERING_WINDOW_REUSES: AtomicU64 = AtomicU64::new(0);
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, grid: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, grid);
+    let reuse_covering = any && !unsized_ask && crate::asked_for!("VICTORY_WINDOW_REUSE_COVERING");
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
+        #[cfg(feature = "diagnostics")]
+        if reuse_covering && shadow.span() != named {
+            COVERING_WINDOW_REUSES.fetch_add(1, Ordering::Relaxed);
+        }
         // (Read first: the lines are shared by all recording threads.)
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
@@ -5842,6 +5866,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, grid: u64) -> Opt
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
         } else if any && !unsized_ask {
+            if reuse_covering {
+                return reuse_covering_window(map, named, address, end);
+            }
             // Reuse an existing view in this cell if it holds the
             // complete range, including a wider window used by an SRV.
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
@@ -6045,11 +6072,29 @@ mod write_combined_tests {
 
 #[cfg(test)]
 mod window_tests {
+    use std::collections::BTreeMap;
+
     use super::{
         ROOT_CONSTANT_BYTES, RootConstant, WINDOW, cover, default_card_limits_mb, grid, holder,
-        longest_tail, register, resolve_card_limits, root_constant, root_constant_end, tail_of,
-        unregister, window_of,
+        longest_tail, register, resolve_card_limits, reuse_covering_window, root_constant, root_constant_end,
+        tail_of, unregister, window_of,
     };
+
+    #[test]
+    fn sized_list_request_can_reuse_a_copy_from_the_previous_cell() {
+        let address = WINDOW * 2 + 5;
+        let end = address + 32;
+        let named = window_of(address, end, WINDOW);
+        let wide = (WINDOW, 2 * WINDOW);
+        let mut windows = BTreeMap::from([(wide, ()), ((WINDOW * 2, 8), ())]);
+        assert_eq!(reuse_covering_window(&windows, named, address, end), wide);
+
+        windows.remove(&wide);
+        assert_eq!(reuse_covering_window(&windows, named, address, end), named);
+
+        windows.extend([(wide, ()), (named, ())]);
+        assert_eq!(reuse_covering_window(&windows, named, address, end), named);
+    }
 
     #[test]
     fn constant_view_stops_at_the_original_window_end() {

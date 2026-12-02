@@ -381,6 +381,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// The host depth/stencil state permits writes to either plane.
+    pub(crate) writes_depth_stencil: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     #[cfg(feature = "diagnostics")]
@@ -635,6 +637,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                writes_depth_stencil: false,
                 pso,
                 root,
                 #[cfg(feature = "diagnostics")]
@@ -650,6 +653,7 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let writes_depth_stencil = depth_stencil_writes(&g.depth);
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -690,6 +694,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                writes_depth_stencil,
                 pso,
                 root,
                 #[cfg(feature = "diagnostics")]
@@ -808,6 +813,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            writes_depth_stencil,
             pso,
             root,
             #[cfg(feature = "diagnostics")]
@@ -847,6 +853,18 @@ impl HostPipeline {
             },
         })
     }
+}
+
+fn depth_stencil_writes(depth: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    let writes_depth = depth.DepthEnable.as_bool() && depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+    let writes_stencil = depth.StencilEnable.as_bool()
+        && depth.StencilWriteMask != 0
+        && [depth.FrontFace, depth.BackFace].iter().any(|face| {
+            [face.StencilFailOp, face.StencilDepthFailOp, face.StencilPassOp]
+                .iter()
+                .any(|&op| op != D3D12_STENCIL_OP_KEEP)
+        });
+    writes_depth || writes_stencil
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
@@ -1071,6 +1089,31 @@ fn root_signature(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn depth_stencil_write_tracking_checks_masks_and_both_stencil_faces() {
+        use super::{GraphicsState, depth_stencil_writes};
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let mut depth = GraphicsState::default().depth;
+        assert!(depth_stencil_writes(&depth));
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!depth_stencil_writes(&depth));
+
+        depth.StencilEnable = true.into();
+        assert!(!depth_stencil_writes(&depth));
+        depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        assert!(depth_stencil_writes(&depth));
+        depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+        depth.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_REPLACE;
+        assert!(depth_stencil_writes(&depth));
+
+        depth.StencilWriteMask = 0;
+        assert!(!depth_stencil_writes(&depth));
+        depth.DepthEnable = false.into();
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(!depth_stencil_writes(&depth));
+    }
+
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 

@@ -913,6 +913,15 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(windows)]
+pub(crate) const MAX_TEXTURE_UAV_BARRIERS: usize = 8;
+
+#[cfg(windows)]
+pub(crate) fn resource_uav_barrier(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Barrier {
+    use windows::core::Interface;
+    Barrier { first: texture.as_raw().cast_const().cast(), ..UAV_BARRIER }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1897,16 +1906,20 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let range;
+        let handles = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            range = (0..u64::from(count))
+                .map(|i| first + 128 * i)
+                .collect::<smallvec::SmallVec<[_; crate::draw::RENDER_TARGET_SLOTS]>>();
+            range.as_slice()
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2273,6 +2286,22 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(windows)]
+    record_group_wait(this, count, &[]);
+    #[cfg(not(windows))]
+    let _ = (this, count);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static GROUPS_SCOPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_groups_scoped() -> u64 {
+    GROUPS_SCOPED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn record_group_wait(this: This, count: u32, textures: &[u64]) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2293,17 +2322,20 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         if timed {
             list.note_op(|| "barrier title".into());
         }
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if !textures.is_empty() && list.wait_for_tracked_texture_uavs(textures) {
+            #[cfg(feature = "diagnostics")]
+            GROUPS_SCOPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
         #[cfg(feature = "diagnostics")]
         if timed {
             list.note_op(|| "after title barrier".into());
         }
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

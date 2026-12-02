@@ -50,6 +50,14 @@ const MOST: usize = 8 << 20;
 /// out of a host copy, and texture copies out of one.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(feature = "diagnostics")]
+pub(super) static CONSTANT_SNAPSHOTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(super) static LARGE_CONSTANT_SNAPSHOTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
     pub(super) dst: usize,
@@ -59,6 +67,8 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    /// Private GPU storage for a constant buffer read after this copy.
+    constant: Option<(ID3D12Resource, u64)>,
 }
 
 impl Placed {
@@ -98,6 +108,25 @@ impl Placed {
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
+}
+
+/// A later CPU or GPU write can change what a descriptor should see.
+fn placed_constant_source(steps: &[Step], last: usize, at: usize, len: usize) -> Option<&Placed> {
+    let Step::Placed(copy) = steps.get(last)? else {
+        return None;
+    };
+    if copy.dst != at || copy.len != len {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let changed = steps[last + 1..].iter().any(|step| match *step {
+        Step::Copy(dst, _, len_changed) | Step::GpuWrite(_, dst, len_changed) => {
+            dst < end && at < dst.saturating_add(len_changed)
+        }
+        Step::Run(_) | Step::Placed(_) => true,
+        _ => false,
+    });
+    (!changed).then_some(copy)
 }
 
 /// Whether a copy waits for flights before its submission is prepared: not;
@@ -153,8 +182,26 @@ unsafe fn wait(
     list: &ID3D12GraphicsCommandList,
     barrier: D3D12_GLOBAL_BARRIER,
 ) {
+    // SAFETY: the caller's.
+    unsafe {
+        if enhanced(host) && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &barrier,
+                },
+            }]);
+            return;
+        }
+    }
+    // SAFETY: an open list.
+    unsafe { wait_legacy(list) };
+}
+
+fn enhanced(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
-    let enhanced = *ENHANCED.get_or_init(|| {
+    *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         // SAFETY: a feature structure of its size.
         let known = unsafe {
@@ -165,19 +212,14 @@ unsafe fn wait(
             )
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
-    });
+    })
+}
+
+/// # Safety
+/// An open list.
+unsafe fn wait_legacy(list: &ID3D12GraphicsCommandList) {
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
-            list.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: &barrier,
-                },
-            }]);
-            return;
-        }
         let alias = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -232,6 +274,34 @@ unsafe fn copy_with_waits(
     }
 }
 
+/// # Safety
+/// The buffer is live, the list open, and the scopes cover both accesses.
+unsafe fn buffer_wait(
+    list: &ID3D12GraphicsCommandList7,
+    buffer: &ID3D12Resource,
+    before: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    after: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+) {
+    let mut barrier = D3D12_BUFFER_BARRIER {
+        SyncBefore: before.0,
+        SyncAfter: after.0,
+        AccessBefore: before.1,
+        AccessAfter: after.1,
+        pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+        Offset: 0,
+        Size: u64::MAX,
+    };
+    // SAFETY: the live resource, list and barrier named by the caller.
+    unsafe {
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+        }]);
+        std::mem::ManuallyDrop::drop(&mut barrier.pResource);
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -239,6 +309,31 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    /// The material pass's complete indirect buffer, immediately after it writes.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_material_arguments(&self, shadow: &Shadow, address: u64, shader: &str) {
+        const COUNT: usize = crate::capture::MATERIAL_DRAW_RECORDS;
+        const BYTES: u64 = (COUNT * size_of::<D3D12_DRAW_ARGUMENTS>()) as u64;
+        let Some(host) = host().filter(|h| enhanced(h)) else { return };
+        let Ok(list) = self.list.cast::<ID3D12GraphicsCommandList7>() else { return };
+        let Some(readback) = host.read_back_buffer(BYTES) else { return };
+        let frame = crate::queue::presented() + 1;
+        let source = &shadow.buffer;
+        let common = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+        let read = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        // SAFETY: the caller identified the live UAV bound to this address
+        // range. The list holds both resources until completion.
+        unsafe {
+            buffer_wait(&list, source, common, read);
+            self.list.CopyBufferRegion(&readback, 0, source, shadow.offset(address), BYTES);
+            buffer_wait(&list, source, read, common);
+        }
+        self.keep(source);
+        self.deferred().indirect_draws.push(crate::capture::DrawArguments {
+            frame, shader: shader.to_owned(), title_argument: address, readback, count: COUNT,
+        });
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -298,16 +393,72 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        deferred.last_placed = Some(deferred.copies.len());
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            constant: None,
         }));
         deferred.title_written();
         self.changed_something();
         true
+    }
+
+    /// Capture a constant written by the most recent placed copy. The
+    /// descriptor reads the GPU copy in this recording's command order.
+    pub(crate) fn snapshot_placed_constant(&self, address: u64, bytes: u32) -> Option<(ID3D12Resource, u64)> {
+        const ALIGNMENT: u32 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+        if bytes == 0 || bytes > 4096 || !crate::asked_for!("VICTORY_PLACED_CONSTANT_SNAPSHOT") {
+            return None;
+        }
+        if bytes > ALIGNMENT && !crate::asked_for!("VICTORY_PLACED_CONSTANT_SNAPSHOT_LARGE") {
+            return None;
+        }
+        let at = usize::try_from(address).ok()?;
+        let len = bytes as usize;
+        let mut deferred = self.deferred();
+        let last = deferred.last_placed?;
+        let copy = placed_constant_source(&deferred.copies, last, at, len)?;
+        if let Some(constant) = &copy.constant {
+            return Some(constant.clone());
+        }
+        let host = host()?;
+        if !enhanced(host) {
+            return None;
+        }
+        let list = self.list.cast::<ID3D12GraphicsCommandList7>().ok()?;
+        let buffer = host.uav_buffer(u64::from(bytes.next_multiple_of(ALIGNMENT)))?;
+        let keep = buffer.cast::<windows::core::IUnknown>().ok()?;
+        name(&buffer, || "constants after a placed copy".into());
+        // SAFETY: the placed step owns the source shadow and its destination
+        // range. The recording holds the private buffer in the same step.
+        let gpu = unsafe {
+            let source = &copy.shadow.buffer;
+            let common = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+            let read = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+            let write = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+            let constant = (D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+            buffer_wait(&list, source, common, read);
+            buffer_wait(&list, &buffer, common, write);
+            self.list.CopyBufferRegion(&buffer, 0, source, copy.shadow.offset(address), u64::from(bytes));
+            buffer_wait(&list, source, read, common);
+            buffer_wait(&list, &buffer, write, constant);
+            buffer.GetGPUVirtualAddress()
+        };
+        let Step::Placed(copy) = &mut deferred.copies[last] else { unreachable!() };
+        copy.constant = Some((buffer.clone(), gpu));
+        deferred.kept.push(keep);
+        #[cfg(feature = "diagnostics")]
+        if bytes > ALIGNMENT {
+            LARGE_CONSTANT_SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CONSTANT_SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+        }
+        Some((buffer, gpu))
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
@@ -344,6 +495,120 @@ impl HostList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_constant_snapshot_keeps_the_copy_before_a_later_write() {
+        check_placed_constant_snapshot::<8>();
+    }
+
+    #[test]
+    fn placed_constant_snapshot_handles_larger_constants() {
+        if !crate::asked_for!("VICTORY_PLACED_CONSTANT_SNAPSHOT_LARGE") {
+            return;
+        }
+        check_placed_constant_snapshot::<140>();
+    }
+
+    fn check_placed_constant_snapshot<const WORDS: usize>() {
+        let Some(host) = host() else { return };
+        if !enhanced(host) {
+            return;
+        }
+        if !crate::asked_for!("VICTORY_PLACED_CONSTANT_SNAPSHOT") {
+            return;
+        }
+        let bytes = (WORDS * size_of::<u32>()) as u64;
+        let shader = compile(
+            &r#"
+cbuffer Data : register(b0) { uint4 words[REGISTER_COUNT]; }
+ByteAddressBuffer raw : register(t0);
+RWByteAddressBuffer output : register(u0);
+[RootSignature("CBV(b0), SRV(t0), UAV(u0)")]
+[numthreads(8, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i >= REGISTER_COUNT * 4) return;
+    uint a = words[i >> 2][i & 3];
+    uint b = raw.Load(i * 4);
+    output.Store(i * 4, a == b ? a : 0u);
+}
+"#.replace("REGISTER_COUNT", &(WORDS / 4).to_string()),
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        ).unwrap();
+        // SAFETY: the bytecode lives through creation of the signature and PSO.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root = host.device.CreateRootSignature(0, &shader).unwrap();
+            let pso = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            }).unwrap();
+            (root, pso)
+        };
+        let (input, cpu) = host.upload_buffer(bytes * 2).unwrap();
+        let expected: [u32; WORDS] = std::array::from_fn(|i| 73 + i as u32 * 19);
+        let after = [0xdeadbeefu32; WORDS];
+        // SAFETY: the mapped upload holds both inputs.
+        unsafe {
+            cpu.cast::<[u32; WORDS]>().write(expected);
+            cpu.add(bytes as usize).cast::<[u32; WORDS]>().write(after);
+        }
+        let mut title = vec![0; (bytes + 32).next_multiple_of(256) as usize];
+        let shadow = Shadow::send_test_copy(host.uav_buffer(title.len() as u64).unwrap(), &mut title);
+        let commands = host.new_list().unwrap();
+        let list = &commands.list;
+        // SAFETY: the buffers are live and the list is open.
+        unsafe { copy_with_waits(host, list, (&shadow.buffer, 32), (&input, 0), bytes, true) };
+        {
+            let mut deferred = commands.deferred();
+            deferred.last_placed = Some(0);
+            deferred.copies.push(Step::Placed(Placed {
+                dst: 32, src: 0, len: bytes as usize, shadow: shadow.clone(),
+                from: None, constant: None,
+            }));
+        }
+        assert!(commands.snapshot_placed_constant(36, 28).is_none());
+        let (constant, gpu) = commands.snapshot_placed_constant(32, bytes as u32).unwrap();
+        assert_eq!(unsafe { constant.GetDesc() }.Width, bytes.next_multiple_of(256));
+        assert_eq!(commands.snapshot_placed_constant(32, bytes as u32).unwrap().1, gpu);
+        let output = host.uav_buffer(bytes).unwrap();
+        let back = host.read_back_buffer(bytes).unwrap();
+        {
+            let mut deferred = commands.deferred();
+            deferred.copies.push(Step::GpuWrite(shadow.clone(), 32, bytes as usize));
+        }
+        assert!(commands.snapshot_placed_constant(32, bytes as u32).is_none());
+        // SAFETY: all ranges lie in live buffers held through the fence.
+        unsafe {
+            copy_with_waits(host, list, (&shadow.buffer, 32), (&input, bytes), bytes, true);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootConstantBufferView(0, gpu);
+            list.SetComputeRootShaderResourceView(1, constant.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            list.Dispatch(WORDS.div_ceil(8) as u32, 1, 1);
+            let enhanced = list.cast::<ID3D12GraphicsCommandList7>().unwrap();
+            buffer_wait(&enhanced, &output,
+                (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            );
+            list.CopyBufferRegion(&back, 0, &output, 0, bytes);
+        }
+        commands.close();
+        assert_eq!(host.log_messages(), None, "recording snapshot");
+        host.execute_sync_internal(&commands);
+        assert_eq!(host.log_messages(), None, "executing snapshot");
+        // SAFETY: the fence completed and the readback contains WORDS words.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut data)).unwrap();
+            let actual = data.cast::<[u32; WORDS]>().read();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert_eq!(actual, expected);
+        }
+        eprintln!("placed constant snapshot returned all {WORDS} words through both CBV and SRV");
+    }
 
     #[test]
     fn copy_scopes_preserve_shader_writes_and_reads() {

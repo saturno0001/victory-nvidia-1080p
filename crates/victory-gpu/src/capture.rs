@@ -50,6 +50,23 @@ pub(crate) fn listed(n: u64) -> bool {
     named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
 }
 
+#[cfg(feature = "diagnostics")]
+struct FrameOps {
+    frame: u64,
+    index: u64,
+    writer: std::io::BufWriter<std::fs::File>,
+}
+
+#[cfg(feature = "diagnostics")]
+static FRAME_OPS: std::sync::Mutex<Option<FrameOps>> = std::sync::Mutex::new(None);
+
+/// Keep only the pipeline and target IDs for draw operations in selected frames.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn compact_ops() -> bool {
+    static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPACT.get_or_init(|| std::env::var("VICTORY_CAPTURE_OPS").as_deref() == Ok("compact"))
+}
+
 /// With a capture folder, for the frames [`listed`]: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
 /// drop in the order recorded (the title records on several threads, so
@@ -59,13 +76,19 @@ pub(crate) fn listed(n: u64) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
+    // A world-frame capture can inspect textures without serializing all
+    // the draw and dispatch arguments for those frames.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_OPS").is_none_or(|v| v != "0")) {
+        return;
+    }
     let frame = crate::queue::presented() + 1;
     if !listed(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
         // did not show).
-        if world_on() && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
+        if !compact_ops() && world_on() && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
             // At most 300 lines of a frame: the world's first frame alone
             // (thousands of operations, recorded before it is known to be
             // the world's) pushed everything before it out.
@@ -92,18 +115,17 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let Some(folder) = folder() else {
         return;
     };
-    static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
     let what = what();
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    if file.as_ref().is_none_or(|f| f.0 != frame) {
+    let mut file = FRAME_OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if file.as_ref().is_none_or(|f| f.frame != frame) {
         let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
             return;
         };
-        *file = Some((frame, 0, made));
+        *file = Some(FrameOps { frame, index: 0, writer: std::io::BufWriter::new(made) });
     }
-    if let Some((_, n, f)) = file.as_mut() {
-        *n += 1;
-        let _ = writeln!(f, "{n} list {list:#x} {what}");
+    if let Some(ops) = file.as_mut() {
+        ops.index += 1;
+        let _ = writeln!(ops.writer, "{} list {list:#x} {what}", ops.index);
     }
 }
 
@@ -113,6 +135,323 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
+
+/// DrawIndirect records read after the list's fence has completed.
+pub(crate) struct DrawArguments {
+    pub(crate) frame: u64,
+    pub(crate) shader: String,
+    pub(crate) title_argument: u64,
+    pub(crate) readback: ID3D12Resource,
+    pub(crate) count: usize,
+}
+
+/// Number of argument records in the material compaction pass's UAV.
+pub(crate) const MATERIAL_DRAW_RECORDS: usize = 64;
+
+pub(crate) fn material_arguments_requested(shader: &str) -> bool {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| std::env::var("VICTORY_CAPTURE_MATERIAL_ARGUMENTS").ok())
+        .as_deref() == Some(shader)
+}
+
+/// A specific texture read or written by a compute pass.
+pub(crate) struct ComputeTextureBinding {
+    pub(crate) name: &'static str,
+    pub(crate) table: u8,
+    pub(crate) offset: u32,
+    pub(crate) unordered: bool,
+    pub(crate) read: ComputeTextureRead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeTextureRead {
+    Barriers,
+    Full,
+    Region([usize; 4]),
+}
+
+const MATERIAL_SHADER: &str = "f0c91b4d2578f5bf";
+const MATERIAL_CONSUMER_SHADER: &str = "cb6adcc6da2613ff";
+
+/// Texture inputs in table zero that feed the translated material mask at table one + 40.
+pub(crate) fn material_input_offsets(shader: &str) -> Option<&'static [u32]> {
+    const INPUTS: &[u32] = &[368, 432, 584, 664, 752, 872, 880, 992, 1000, 1016, 1168, 1264, 1312];
+    (shader == MATERIAL_SHADER).then_some(INPUTS)
+}
+
+/// Full-size RGBA8 textures confirmed at the material mask's table-zero slots.
+pub(crate) const MASK_RGBA_INPUTS: [(&str, u32); 6] = [
+    ("mask-584", 584),
+    ("mask-752", 752),
+    ("mask-872", 872),
+    ("mask-1000", 1000),
+    ("mask-1168", 1168),
+    ("mask-1264", 1264),
+];
+
+/// Samples once per four presents for a bounded number of frames.
+pub(crate) fn mask_rgba_sample(shader: &str) -> Option<(u64, ComputeTextureRead)> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static READ: std::sync::OnceLock<Option<ComputeTextureRead>> = std::sync::OnceLock::new();
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if shader != MATERIAL_SHADER {
+        return None;
+    }
+    let read = (*READ.get_or_init(|| {
+        material_flow_read(std::env::var_os("VICTORY_CAPTURE_MASK_RGBA").as_deref(), material_probe_rect())
+    }))?;
+    let frame = crate::queue::presented() + 1;
+    let paired = folder().is_some();
+    if paired && !listed(frame) {
+        return None;
+    }
+    let first = FIRST.fetch_min(frame, Relaxed).min(frame);
+    let offset = frame - first;
+    if offset > 400 || (!paired && offset % 4 != 0) || LAST.fetch_max(frame, Relaxed) >= frame {
+        return None;
+    }
+    tracing::info!(frame, "material mask regions scheduled");
+    Some((frame, read))
+}
+
+/// Use the material probe's transitions without allocating a readback buffer.
+pub(crate) fn material_barriers_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_MATERIAL_BARRIERS_ONLY"))
+}
+
+fn material_probe_rect() -> Option<[usize; 4]> {
+    static RECT: std::sync::OnceLock<Option<[usize; 4]>> = std::sync::OnceLock::new();
+    *RECT.get_or_init(|| {
+        let rect = parse_compute_texture_crop(&std::env::var("VICTORY_CAPTURE_MATERIAL_PROBE").ok()?)?;
+        (rect[2] <= 256 && rect[3] <= 256).then_some(rect)
+    })
+}
+
+/// Sample the same frame offsets with or without a texture read.
+fn material_sample_frame(frame: u64, start: bool) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let first = if start { FIRST.fetch_min(frame, Ordering::Relaxed).min(frame) } else { FIRST.load(Ordering::Relaxed) };
+    frame.checked_sub(first).is_some_and(|offset| [2, 6, 12, 24, 42, 80, 122, 150].contains(&offset))
+}
+
+fn material_flow_read(mode: Option<&std::ffi::OsStr>, rect: Option<[usize; 4]>) -> Option<ComputeTextureRead> {
+    match mode? {
+        value if value == "barriers" => Some(ComputeTextureRead::Barriers),
+        value if value != "0" => rect.map(ComputeTextureRead::Region),
+        _ => None,
+    }
+}
+
+fn configured_material_flow_read() -> Option<ComputeTextureRead> {
+    static READ: std::sync::OnceLock<Option<ComputeTextureRead>> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| {
+        material_flow_read(std::env::var_os("VICTORY_CAPTURE_MATERIAL_FLOW").as_deref(), material_probe_rect())
+    })
+}
+
+fn material_flow_binding(shader: &str, after_dispatch: bool) -> Option<ComputeTextureBinding> {
+    // The producer writes table 1 + 40; this consumer reads that texture at table 1 + 48.
+    let (name, offset) = match (shader, after_dispatch) {
+        (MATERIAL_SHADER, true) => ("material-output", 40),
+        (MATERIAL_CONSUMER_SHADER, false) => ("material-consumer", 48),
+        _ => return None,
+    };
+    Some(ComputeTextureBinding { name, table: 1, offset, unordered: after_dispatch, read: ComputeTextureRead::Barriers })
+}
+
+pub(crate) fn compute_material_flow(shader: &str, after_dispatch: bool) -> Option<(u64, ComputeTextureBinding)> {
+    let mut binding = material_flow_binding(shader, after_dispatch)?;
+    if folder().is_some() {
+        return None;
+    }
+    binding.read = configured_material_flow_read()?;
+    let frame = crate::queue::presented() + 1;
+    material_sample_frame(frame, false).then_some((frame, binding))
+}
+
+pub(crate) fn compute_texture_input(shader: &str) -> Option<(u64, ComputeTextureBinding)> {
+    static VISIBILITY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static BASE_COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let visibility = VISIBILITY.get_or_init(|| std::env::var("VICTORY_CAPTURE_WEATHERING_VISIBILITY").ok());
+    let base_color = *BASE_COLOR.get_or_init(|| std::env::var("VICTORY_CAPTURE_MATERIAL_BASE_COLOR").as_deref() == Ok("1"));
+    let standalone = shader == MATERIAL_SHADER && material_barriers_only() && folder().is_none();
+    let mut input = if (base_color || standalone) && shader == MATERIAL_SHADER {
+        let read = if material_barriers_only() { ComputeTextureRead::Barriers } else { ComputeTextureRead::Full };
+        ComputeTextureBinding { name: "base-color", table: 0, offset: 584, unordered: false, read }
+    } else if visibility.as_deref() == Some(shader) {
+        ComputeTextureBinding { name: "visibility", table: 1, offset: 8, unordered: false, read: ComputeTextureRead::Full }
+    } else {
+        return None;
+    };
+    let frame = crate::queue::presented() + 1;
+    if standalone {
+        let rect = material_probe_rect();
+        if (rect.is_some() || configured_material_flow_read().is_some())
+            && material_sample_frame(frame, true)
+            && let Some(rect) = rect
+        {
+            input.read = ComputeTextureRead::Region(rect);
+        }
+    }
+    (standalone || listed(frame)).then_some((frame, input))
+}
+
+pub(crate) fn rgba8_bytes(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+}
+
+/// Selected pixels from a texture, recorded around the compute dispatch.
+pub(crate) struct ComputeTextureReadback {
+    pub(crate) name: &'static str,
+    pub(crate) frame: u64,
+    pub(crate) resource: usize,
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) probe: Option<[usize; 4]>,
+}
+
+fn parse_compute_texture_crop(value: &str) -> Option<[usize; 4]> {
+    let mut fields = value.split(',').map(|field| field.trim().parse::<usize>().ok());
+    let [left, top, width, height] = [fields.next()??, fields.next()??, fields.next()??, fields.next()??];
+    if fields.next().is_some() || width == 0 || height == 0 {
+        return None;
+    }
+    left.checked_add(width)?;
+    top.checked_add(height)?;
+    Some([left, top, width, height])
+}
+
+impl ComputeTextureReadback {
+    pub(crate) fn report(&self) {
+        // Optional x, y, width, height in raw texture pixels. The default samples the kitchen ceiling.
+        static RECT: std::sync::OnceLock<[usize; 4]> = std::sync::OnceLock::new();
+        let [left, top, width, height] = if let Some([_, _, width, height]) = self.probe {
+            [0, 0, width, height]
+        } else {
+            *RECT.get_or_init(|| {
+                std::env::var("VICTORY_CAPTURE_TEXTURE_RECT").ok()
+                    .and_then(|value| parse_compute_texture_crop(&value))
+                    .unwrap_or([394, 26, 56, 42])
+            })
+        };
+        let f = self.footprint.Footprint;
+        if !rgba8_bytes(f.Format)
+            || (f.Width as usize) < left + width || (f.Height as usize) < top + height
+        {
+            return;
+        }
+        let pitch = f.RowPitch as usize;
+        let start = self.footprint.Offset as usize;
+        let end = start + (top + height - 1) * pitch + (left + width) * 4;
+        let range = D3D12_RANGE { Begin: start + top * pitch + left * 4, End: end };
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: the fence passed, and the D3D12 copy footprint covers this rectangle.
+        let bytes = unsafe {
+            if self.buffer.Map(0, Some(&range), Some(&mut ptr)).is_err() {
+                return;
+            }
+            let mut bytes = Vec::with_capacity(width * height * 4);
+            if !ptr.is_null() {
+                for y in top..top + height {
+                    let from = ptr.cast::<u8>().add(start + y * pitch + left * 4);
+                    bytes.extend_from_slice(std::slice::from_raw_parts(from, width * 4));
+                }
+            }
+            self.buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+            bytes
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(rect) = self.probe {
+            let mut levels: Vec<_> = bytes.chunks_exact(4).map(|p| {
+                (54 * u32::from(p[0]) + 183 * u32::from(p[1]) + 19 * u32::from(p[2])) >> 8
+            }).collect();
+            let black = bytes.chunks_exact(4).filter(|p| p[..3] == [0, 0, 0]).count();
+            let pixels = levels.len();
+            let (_, median, _) = levels.select_nth_unstable(pixels / 2);
+            let digest = blake3::hash(&bytes);
+            let rgba: [u8; 4] = std::array::from_fn(|channel| {
+                let mut values: Vec<_> = bytes.chunks_exact(4).map(|p| p[channel]).collect();
+                *values.select_nth_unstable(pixels / 2).1
+            });
+            tracing::info!(input = self.name, frame = self.frame, resource = self.resource,
+                ?rect, pixels, black, median = *median, digest = %digest, ?rgba,
+                "material input region read after fence");
+            return;
+        }
+        let Some(folder) = folder() else { return };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!("{}-{}-{:#x}-{serial}.rgba", self.name, self.frame, self.resource));
+        match std::fs::write(&path, bytes) {
+            Ok(()) => tracing::info!(input = self.name, frame = self.frame, resource = self.resource, ?path, "compute texture input saved"),
+            Err(error) => tracing::warn!(input = self.name, ?path, %error, "compute texture input could not be saved"),
+        }
+    }
+}
+
+/// Exact pixel-shader hashes to inspect on frames selected for capture.
+pub(crate) fn indirect_draw_requested(frame: u64, shader: &str) -> bool {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_INDIRECT_SHADERS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|hash| hash.len() == 16 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    });
+    !hashes.is_empty() && hashes.iter().any(|hash| hash == shader) && listed(frame)
+}
+
+impl DrawArguments {
+    pub(crate) fn report(&self) {
+        let mut ptr = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: self.count * size_of::<D3D12_DRAW_ARGUMENTS>() };
+        // SAFETY: the list has completed and the readback holds `count` draw records.
+        unsafe {
+            if self.readback.Map(0, Some(&range), Some(&mut ptr)).is_err() {
+                return;
+            }
+            if !ptr.is_null() {
+                let draws = std::slice::from_raw_parts(ptr.cast::<D3D12_DRAW_ARGUMENTS>(), self.count);
+                self.log_draws(draws);
+            }
+            self.readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+    }
+
+    fn log_draws(&self, draws: &[D3D12_DRAW_ARGUMENTS]) {
+        let [args] = draws else {
+            let instances: Vec<u32> = draws.iter().map(|args| args.InstanceCount).collect();
+            let vertices: Vec<u32> = draws.iter().map(|args| args.VertexCountPerInstance).collect();
+            tracing::info!(
+                frame = self.frame,
+                shader = self.shader,
+                title_argument = format_args!("{:#x}", self.title_argument),
+                ?vertices, ?instances,
+                "captured material argument producer"
+            );
+            return;
+        };
+        tracing::info!(
+            frame = self.frame,
+            shader = self.shader,
+            title_argument = format_args!("{:#x}", self.title_argument),
+            vertices = args.VertexCountPerInstance,
+            instances = args.InstanceCount,
+            first_vertex = args.StartVertexLocation,
+            first_instance = args.StartInstanceLocation,
+            "captured indirect draw arguments"
+        );
+    }
+}
 
 /// Whether `VICTORY_CAPTURE_WORLD` is set.
 fn world_on() -> bool {
@@ -146,7 +485,12 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
-    let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
+    // `VICTORY_CAPTURE_WORLD_BEFORE=0` omits that periodic readback.
+    static BEFORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let before_world = world_on()
+        && n.is_multiple_of(16)
+        && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX
+        && *BEFORE.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD_BEFORE").is_none_or(|v| v != "0"));
     // In the world: every 8th frame's picture, a timeline of the opening
     // cutscene (its shots do not fall on the same frame numbers from run to
     // run, so single frames cannot be compared between runs).
@@ -157,6 +501,16 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    #[cfg(feature = "diagnostics")]
+    if listed(n) {
+        use std::io::Write;
+        let mut file = FRAME_OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ops) = file.as_mut().filter(|ops| ops.frame == n)
+            && let Err(error) = ops.writer.flush()
+        {
+            tracing::warn!(frame = n, %error, "frame operations could not be flushed");
+        }
+    }
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
@@ -240,22 +594,64 @@ pub(crate) fn read_back(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
-    read_back_of(device, list, texture, 0)
+    read_back_of(device, list, texture, 0, None)
 }
 
-/// As [`read_back`], of subresource `sub` (the stencil plane of a
-/// one-level, one-slice depth-stencil texture is subresource 1).
+/// Records a readback covering only a rectangle of the first RGBA8 subresource.
+pub(crate) fn read_back_region(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    rect: [usize; 4],
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_of(device, list, texture, 0, Some(rect))
+}
+
+fn readback_region(
+    desc: D3D12_RESOURCE_DESC,
+    [left, top, width, height]: [usize; 4],
+) -> Option<(D3D12_RESOURCE_DESC, D3D12_BOX)> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+        || !rgba8_bytes(desc.Format) || width == 0 || height == 0
+    {
+        return None;
+    }
+    let right = u32::try_from(left.checked_add(width)?).ok()?;
+    let bottom = u32::try_from(top.checked_add(height)?).ok()?;
+    if u64::from(right) > desc.Width || bottom > desc.Height {
+        return None;
+    }
+    let cropped = D3D12_RESOURCE_DESC {
+        Width: width as u64,
+        Height: height as u32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        ..desc
+    };
+    let region = D3D12_BOX { left: left as u32, top: top as u32, front: 0, right, bottom, back: 1 };
+    Some((cropped, region))
+}
+
+/// As [`read_back`], of subresource `sub`, or a crop of the first subresource.
 fn read_back_of(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     sub: u32,
+    rect: Option<[usize; 4]>,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
-    // SAFETY: a live texture; outputs for one subresource.
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let (desc, region) = if let Some(rect) = rect {
+        let (cropped, region) = readback_region(desc, rect)?;
+        (cropped, Some(region))
+    } else {
+        (desc, None)
+    };
+    // SAFETY: outputs for one subresource.
     unsafe {
-        let desc = texture.GetDesc();
         device.GetCopyableFootprints(
             &desc,
             sub,
@@ -312,7 +708,7 @@ fn read_back_of(
                 SubresourceIndex: sub,
             },
         };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, region.as_ref().map(std::ptr::from_ref));
         Some((buffer, footprint))
     }
 }
@@ -358,7 +754,14 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
+    *ON.get_or_init(|| folder().is_some() && (crate::switch::on("VICTORY_DUMP_TARGETS") || material_grid()))
+}
+
+/// The material classifiers use 32-bit words, which lose their values in the PNG view.
+/// This capture mode saves only 40 by 23 word targets, with no GPU row padding.
+fn material_grid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_MATERIAL_GRID"))
 }
 
 /// Notes a title texture the frame being built renders to or writes.
@@ -370,6 +773,15 @@ pub(crate) fn note_target(resource: crate::object::This) {
     if !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
     {
+        if material_grid() {
+            // SAFETY: the host copy owns the texture.
+            let d = unsafe { copy.texture.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || d.Format != DXGI_FORMAT_R32_UINT || d.Width != 40 || d.Height != 23
+            {
+                return;
+            }
+        }
         targets.push((resource as usize, copy));
     }
 }
@@ -401,6 +813,7 @@ fn dump_one(
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
 ) {
+    let grid = material_grid();
     let Ok(list) = host.new_list() else { return };
     let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -418,7 +831,7 @@ fn dump_one(
         let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
+            .then(|| read_back_of(&host.device, &list.list, texture, 1, None))
             .flatten();
         if state != copy {
             list.list
@@ -442,6 +855,22 @@ fn dump_one(
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        if grid {
+            let bytes: Vec<u8> = rows.chunks_exact(pitch)
+                .flat_map(|row| &row[..f.Width as usize * size_of::<u32>()])
+                .copied()
+                .collect();
+            let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}.bin", d.Width, d.Height, d.Format.0);
+            if let Some(folder) = folder() {
+                let path = folder.join(name);
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => tracing::info!(?path, "material grid saved"),
+                    Err(error) => tracing::warn!(?path, %error, "material grid could not be saved"),
+                }
+            }
+            buffer.Unmap(0, None);
+            return;
+        }
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -844,6 +1273,76 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn material_flow_barriers_do_not_configure_a_readback() {
+        use super::{ComputeTextureRead, material_flow_read};
+        use std::ffi::OsStr;
+
+        let rect = Some([572, 558, 87, 10]);
+        assert_eq!(material_flow_read(Some(OsStr::new("barriers")), None), Some(ComputeTextureRead::Barriers));
+        assert_eq!(material_flow_read(Some(OsStr::new("barriers")), rect), Some(ComputeTextureRead::Barriers));
+        assert_eq!(material_flow_read(Some(OsStr::new("1")), rect), rect.map(ComputeTextureRead::Region));
+        assert_eq!(material_flow_read(Some(OsStr::new("1")), None), None);
+        assert_eq!(material_flow_read(Some(OsStr::new("0")), rect), None);
+        assert_eq!(material_flow_read(None, rect), None);
+    }
+
+    #[test]
+    fn material_flow_reads_the_written_view_and_its_first_consumer() {
+        use super::material_flow_binding;
+
+        let producer = "f0c91b4d2578f5bf";
+        let consumer = "cb6adcc6da2613ff";
+        let out = material_flow_binding(producer, true).unwrap();
+        assert_eq!((out.name, out.table, out.offset, out.unordered), ("material-output", 1, 40, true));
+        let input = material_flow_binding(consumer, false).unwrap();
+        assert_eq!((input.name, input.table, input.offset, input.unordered), ("material-consumer", 1, 48, false));
+        assert!(material_flow_binding(producer, false).is_none());
+        assert!(material_flow_binding(consumer, true).is_none());
+    }
+
+    #[test]
+    fn compute_texture_readback_region_bounds_the_copy_and_footprint() {
+        use super::*;
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1280,
+            Height: 720,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            ..Default::default()
+        };
+        let (crop, source) = readback_region(desc, [572, 558, 87, 10]).unwrap();
+        assert_eq!((crop.Width, crop.Height, crop.Format), (87, 10, desc.Format));
+        assert_eq!(
+            (source.left, source.top, source.front, source.right, source.bottom, source.back),
+            (572, 558, 0, 659, 568, 1),
+        );
+        assert!(readback_region(desc, [1279, 719, 1, 1]).is_some());
+        assert!(readback_region(desc, [1279, 719, 2, 1]).is_none());
+        assert!(readback_region(desc, [1279, 719, 1, 2]).is_none());
+        assert!(readback_region(desc, [usize::MAX, 0, 2, 1]).is_none());
+        assert!(readback_region(desc, [0, 0, 0, 1]).is_none());
+        let multisampled = D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc };
+        assert!(readback_region(multisampled, [572, 558, 87, 10]).is_none());
+    }
+
+    #[test]
+    fn compute_texture_crop_checks_the_rectangle() {
+        use super::parse_compute_texture_crop;
+
+        assert_eq!(parse_compute_texture_crop("520, 465,170,120"), Some([520, 465, 170, 120]));
+        assert_eq!(parse_compute_texture_crop("0,0,1,1"), Some([0, 0, 1, 1]));
+        for invalid in ["", "0,0,1", "0,0,1,1,2", "-1,0,1,1", "0,0,0,1", "0,0,1,0"] {
+            assert_eq!(parse_compute_texture_crop(invalid), None, "{invalid}");
+        }
+        assert_eq!(parse_compute_texture_crop(&format!("{},0,1,1", usize::MAX)), None);
+        assert_eq!(parse_compute_texture_crop(&format!("0,{},1,1", usize::MAX)), None);
+    }
+
+    #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
     }
@@ -860,5 +1359,30 @@ mod tests {
         assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+    }
+}
+
+#[cfg(test)]
+mod material_input_tests {
+    #[test]
+    fn material_trace_matches_the_translated_mask_inputs() {
+        assert_eq!(
+            super::material_input_offsets("f0c91b4d2578f5bf"),
+            Some(&[368, 432, 584, 664, 752, 872, 880, 992, 1000, 1016, 1168, 1264, 1312][..])
+        );
+        assert_eq!(super::material_input_offsets("cb6adcc6da2613ff"), None);
+    }
+}
+
+#[cfg(test)]
+mod mask_pixel_tests {
+    #[test]
+    fn sampled_mask_slots_are_the_rgba8_subset_of_the_translated_inputs() {
+        let all = super::material_input_offsets("f0c91b4d2578f5bf").unwrap();
+        assert_eq!(
+            super::MASK_RGBA_INPUTS.map(|(_, offset)| offset),
+            [584, 752, 872, 1000, 1168, 1264]
+        );
+        assert!(super::MASK_RGBA_INPUTS.iter().all(|(_, offset)| all.contains(offset)));
     }
 }

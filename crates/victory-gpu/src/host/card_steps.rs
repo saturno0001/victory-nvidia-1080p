@@ -3,6 +3,7 @@
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use super::*;
 use crate::shadow::Shadow;
@@ -105,6 +106,38 @@ fn placed_order() -> bool {
 
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
+
+#[cfg(feature = "diagnostics")]
+fn describe_placed_conflict(
+    does: &[Does],
+    steps: &[(usize, usize)],
+    behind: Option<(usize, usize)>,
+    lists: usize,
+    by_order: bool,
+) -> &'static str {
+    let Some((placed, dependent)) = behind else {
+        tracing::info!(lists, by_order, "placed copy overlaps earlier steps");
+        return "overlap with steps before the placed copy";
+    };
+    let Does::Placed { dst, src, len } = does[placed] else {
+        return BEHIND_PLACED;
+    };
+    let (read, write) = reads_writes(&does[dependent]).unwrap_or(((0, 0), (0, 0)));
+    let overlap = read.1.min(dst + len).saturating_sub(read.0.max(dst));
+    let same_list = steps[placed].0 == steps[dependent].0;
+    tracing::info!(
+        lists, by_order, same_list, copy_bytes = len,
+        read_bytes = read.1 - read.0, write_bytes = write.1 - write.0,
+        overlap, copy_src = format_args!("{src:#x}"), copy_dst = format_args!("{dst:#x}"),
+        dependent_src = format_args!("{:#x}", read.0),
+        "placed copy has a dependent step"
+    );
+    if same_list {
+        "dependent step follows the placed copy in the same list"
+    } else {
+        "dependent step follows the placed copy in another list"
+    }
+}
 
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
@@ -505,7 +538,14 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let split = (place(reader)? >= cut).then_some(cut);
+    #[cfg(feature = "diagnostics")]
+    if let Some(cut) = split
+        && crate::asked_for!("VICTORY_PLACED_CONFLICT_TRACE")
+    {
+        tracing::info!(cut, lists = runs.len(), "split the submission after its placed copy");
+    }
+    split
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -562,6 +602,20 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+type ConstantSlot = (usize, u32, u64, u32);
+
+fn constant_slot_groups(slots: impl Iterator<Item = ConstantSlot>, parts: usize) -> Vec<Vec<ConstantSlot>> {
+    let mut groups = vec![Vec::new(); parts];
+    for slot in slots {
+        groups[slot.1 as usize / 4 % parts].push(slot);
+    }
+    groups
+}
+
+// Count only the submissions large enough to go through the worker pool.
+#[cfg(feature = "diagnostics")]
+static SLOT_TIMES: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -597,15 +651,7 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            list.ResourceBarrier(&[earlier_writes()]);
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
@@ -622,10 +668,24 @@ fn record(
     }
 }
 
+fn earlier_writes() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// Upload table held until this list lands. The pointer is its mapping.
+    gather_table: Option<(ID3D12Resource, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -639,6 +699,7 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static GATHERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -678,6 +739,76 @@ impl Taken {
 }
 
 impl Host {
+    /// Gather one level of constants from a single shadow. Source reads may
+    /// overlap, but each dispatch group must own all of its destination bytes.
+    /// Return before touching the list if the batch cannot be gathered.
+    fn gather_constants(&self, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64, u64)]) -> bool {
+        if !(12..=MOST).contains(&reads.len()) {
+            return false;
+        }
+        let source = reads[0].0;
+        // SAFETY: every resource in `reads` is live for this submission.
+        let description = unsafe { source.GetDesc() };
+        if source.as_raw() == own.between.as_raw()
+            || !description.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || description.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        {
+            return false;
+        }
+        let mut records: Vec<[u32; 3]> = Vec::with_capacity(reads.len());
+        let mut end = 0;
+        for &(buffer, src, dst, bytes) in reads {
+            let (Some(src_end), Some(dst_end)) = (src.checked_add(bytes), dst.checked_add(bytes)) else {
+                return false;
+            };
+            if buffer.as_raw() != source.as_raw()
+                || dst < end
+                || bytes == 0
+                || bytes > send::COPY_CHUNK_BYTES as u64
+                || (src | dst | bytes) & 3 != 0
+                || src_end > description.Width
+                || src_end > u64::from(u32::MAX) + 1
+                || dst_end > BETWEEN
+            {
+                return false;
+            }
+            records.push([src as u32, dst as u32, bytes as u32]);
+            end = dst_end;
+        }
+        let Some(pass) = send::batch_copy_pass(self) else {
+            return false;
+        };
+        if own.gather_table.is_none() {
+            own.gather_table = self.upload_buffer((MOST * size_of::<[u32; 3]>()) as u64)
+                .map(|(buffer, address)| (buffer, address as usize));
+        }
+        let Some((table, address)) = &own.gather_table else {
+            return false;
+        };
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let constants = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        let list = &own.list.list;
+        // SAFETY: the list is open. The table is large enough for all records
+        // and owned by this list until completion. The validated byte ranges
+        // and resource states are the same ones used by the copy path.
+        unsafe {
+            std::ptr::copy_nonoverlapping(records.as_ptr(), *address as *mut [u32; 3], records.len());
+            list.ResourceBarrier(&[earlier_writes(), transition(&own.between, common, write)]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(0, source.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(1, table.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, own.between.GetGPUVirtualAddress());
+            list.Dispatch(records.len() as u32, 1, 1);
+            list.ResourceBarrier(&[transition(&own.between, write, constants), transition(source, read, common)]);
+        }
+        GATHERED[0].fetch_add(reads.len() as u64, Ordering::Relaxed);
+        GATHERED[1].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
@@ -714,7 +845,15 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let by_order = placed_order();
+        let mut behind = None;
+        let chosen = plan(&does, stage(), by_order, &mut behind).map_err(|why| {
+            #[cfg(feature = "diagnostics")]
+            if why == BEHIND_PLACED && crate::asked_for!("VICTORY_PLACED_CONFLICT_TRACE") {
+                return describe_placed_conflict(&does, &steps, behind, runs.len(), by_order);
+            }
+            why
+        })?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -807,7 +946,7 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -854,7 +993,11 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            let gathered = levels == 0 && writes.is_empty() && crate::asked_for!("VICTORY_CARD_GATHER_CONSTANTS")
+                && self.gather_constants(&mut own, &reads);
+            if !gathered {
+                record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            }
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -864,17 +1007,29 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            let slots = ops.iter().filter_map(|op| {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    return Some((*heap, *index, gpu + op.at, op.len as u32));
-                }
-                None
-            });
-            crate::descriptor::constant_slots(&own.between, slots);
+        let grouped = parts > 1 && crate::asked_for!("VICTORY_GROUP_CONSTANT_SLOTS");
+        #[cfg(feature = "diagnostics")]
+        let started = (parts > 1).then(std::time::Instant::now);
+        let slots = || ops.iter().filter_map(|op| match &op.to {
+            To::Slot(heap, index) => Some((*heap, *index, gpu + op.at, op.len as u32)),
+            _ => None,
         });
+        if grouped {
+            let groups = constant_slot_groups(slots(), parts);
+            crate::land::each_under(parts, &|part| {
+                crate::descriptor::constant_slots(&own.between, groups[part].iter().copied());
+            });
+        } else {
+            crate::land::each_under(parts, &|part| {
+                crate::descriptor::constant_slots(&own.between, slots().filter(|slot| slot.1 as usize / 4 % parts == part));
+            });
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = started {
+            let [count, micros] = &SLOT_TIMES[usize::from(grouped)];
+            count.fetch_add(1, Ordering::Relaxed);
+            micros.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -899,7 +1054,7 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own { list, between, gather_table: None })
     }
 }
 
@@ -940,8 +1095,19 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let [reads, dispatches] = GATHERED.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed));
+    if dispatches != 0 {
+        tracing::info!(reads, dispatches, frames, "gathered constant buffer reads");
+    }
     #[cfg(feature = "diagnostics")]
     {
+        for (grouped, [count, micros]) in SLOT_TIMES.iter().enumerate() {
+            let count = count.swap(0, Ordering::Relaxed);
+            let micros = micros.swap(0, Ordering::Relaxed);
+            if count != 0 {
+                tracing::info!(grouped, count, micros, frames, "constant slot preparation");
+            }
+        }
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut noted: Vec<_> = noted.into_iter().collect();
         noted.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.0));
@@ -966,6 +1132,91 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_slot_groups_keep_heap_entries_in_command_order() {
+        let entries = [
+            (9, 37, 0x1000, 480),
+            (5, 0, 0x2000, 160),
+            (9, 37, 0x3000, 320),
+            (3, 35, 0x4000, 32),
+            (5, 128, 0x5000, 128),
+            (5, 0, 0x6000, 480),
+            (9, 1, 0x7000, 256),
+        ];
+        let groups = constant_slot_groups(entries.into_iter(), 8);
+        assert_eq!(groups.len(), 8);
+        for (part, slots) in groups.iter().enumerate() {
+            let expected: Vec<_> = entries.into_iter().filter(|slot| slot.1 as usize / 4 % 8 == part).collect();
+            assert_eq!(*slots, expected, "worker {part}");
+        }
+    }
+
+    #[test]
+    #[ignore = "uses a real D3D12 device"]
+    fn gathered_constants_match_small_copies_and_keep_padding() {
+        const SIZE: usize = 64 * 1024;
+        let host = host().expect("D3D12 device");
+        let source = host.uav_buffer(SIZE as u64).expect("source");
+        let (upload, input) = host.upload_buffer((2 * SIZE) as u64).expect("initial bytes");
+        let values: Vec<u8> = (0..SIZE).map(|i| ((i * 12913) ^ (i / 67)) as u8).collect();
+        let reads: Vec<_> = (0..64).map(|i| (&source, (i * 636 + 4) as u64, (i * 768) as u64, 480)).collect();
+        let mut expected = vec![0xa7; SIZE];
+        for &(_, src, dst, len) in &reads {
+            let (src, dst, len) = (src as usize, dst as usize, len as usize);
+            expected[dst..dst + len].copy_from_slice(&values[src..src + len]);
+        }
+        // SAFETY: the upload allocation covers both initial contents.
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr(), input, SIZE);
+            std::ptr::write_bytes(input.add(SIZE), 0xa7, SIZE);
+        }
+        let read_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let mut back: Option<ID3D12Resource> = None;
+        // SAFETY: the readback heap and buffer limits match the test range.
+        unsafe {
+            let description = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..source.GetDesc() };
+            host.device.CreateCommittedResource(
+                &read_heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back,
+            ).unwrap();
+        }
+        let back = back.expect("readback");
+        for gather in [false, true] {
+            let mut own = host.own_list().expect("constant copy list");
+            let init = host.new_list().expect("initialization list");
+            // SAFETY: live buffers, an open list and the allocated ranges.
+            unsafe {
+                init.list.CopyBufferRegion(&source, 0, &upload, 0, SIZE as u64);
+                init.list.CopyBufferRegion(&own.between, 0, &upload, SIZE as u64, SIZE as u64);
+            }
+            init.close();
+            host.execute(&[&init]);
+
+            if gather {
+                assert!(!host.gather_constants(&mut own, &reads[..2]));
+                let mut overlapping = reads.clone();
+                overlapping[1].2 = overlapping[0].2;
+                assert!(!host.gather_constants(&mut own, &overlapping));
+                assert!(host.gather_constants(&mut own, &reads), "valid reads must use the gather");
+            } else {
+                record(true, &own.list.list, &own.between, &reads, &[]);
+            }
+            // SAFETY: both paths leave the scratch buffer copy-readable.
+            unsafe { own.list.list.CopyBufferRegion(&back, 0, &own.between, 0, SIZE as u64) };
+            own.list.close();
+            host.execute(&[&own.list]);
+            // SAFETY: the submission completed and the mapped range is live.
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: SIZE }), Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), SIZE);
+                let difference = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(difference, None);
+            }
+        }
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

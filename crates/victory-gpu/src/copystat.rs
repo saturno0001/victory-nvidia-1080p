@@ -1378,7 +1378,7 @@ pub(crate) fn log(frames: f64) {
         if rank >= 40
             && !matches!(
                 what.split(' ').next(),
-                Some("dispatch_gpu" | "after_dispatch" | "indirect_gpu" | "after_indirect" | "indirect_clamp" | "after_clamp")
+                Some("dispatch_gpu" | "after_dispatch" | "indirect_gpu" | "after_indirect" | "indirect_clamp" | "after_clamp" | "dlss_gpu" | "after_dlss")
             )
         {
             continue;

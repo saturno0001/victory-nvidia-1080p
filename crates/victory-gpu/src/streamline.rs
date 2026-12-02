@@ -928,6 +928,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     };
     // The inputs as a compute shader's would be (aliased views, uploads of
     // title-written textures, depth twins), then in the states DLSS is told.
+    #[cfg(feature = "diagnostics")]
+    let measure = {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        host.relay_timing_active()
+            && *ENABLED.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING_DLSS"))
+    };
+    #[cfg(feature = "diagnostics")]
+    if measure {
+        host.note_op(|| "dlss_gpu prepare".to_owned());
+    }
     let used = |i: usize| {
         !up.resources[i].0.is_null()
             && (i != REACTIVE || plan.asked.reactive)
@@ -951,7 +961,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    #[cfg(feature = "diagnostics")]
+    if measure {
+        host.note_op(|| "dlss_gpu evaluate".to_owned());
+    }
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    #[cfg(feature = "diagnostics")]
+    if measure {
+        host.note_op(|| "after_dlss evaluate".to_owned());
+    }
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };

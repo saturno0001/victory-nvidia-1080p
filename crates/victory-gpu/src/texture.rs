@@ -897,7 +897,7 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 /// Whether `list` has recorded [`upload_from`]'s upload of `resource`
-/// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
+/// from level `first`, or one that already covers it on this list.
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
     list.used(upload_key(resource, first))
@@ -915,6 +915,17 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+#[test]
+fn a_missing_host_texture_does_not_claim_an_upload() {
+    let host = crate::host::host().expect("D3D12 test device");
+    let list = host.new_list().expect("command list");
+    let resource = std::ptr::null_mut();
+    upload_from(&list, resource, 0);
+    assert!(!upload_listed(&list, resource, 0), "the upload was never recorded");
+    assert!(!list.used(resource as usize), "the next use must be allowed to retry");
+}
+
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -929,21 +940,30 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    let key = upload_key(resource, first);
+    if list.used(key) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if list.used(resource as usize) && staged_from(resource) <= first {
+        list.first_use(key);
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
+        crate::residency::note_staging_deferred();
         return;
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
+        crate::residency::note_staging_deferred();
         return;
     };
-    UPLOAD_STAGED.set(true);
+    // Leave both first-use markers clear when staging cannot be prepared.
+    let note_upload = || {
+        list.first_use(resource as usize);
+        list.first_use(key);
+        UPLOAD_STAGED.set(true);
+    };
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -994,12 +1014,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
+            crate::residency::note_staging_deferred();
             return;
         };
+        note_upload();
         record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         return;
     }
+    note_upload();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).

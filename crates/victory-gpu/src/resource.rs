@@ -1909,6 +1909,31 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    texture_headrooms(memory, 0, 0)[0] > 0
+}
+
+#[cfg(any(windows, test))]
+fn sampled_texture_line(budget: u64, ordinary: u64, extra: u64) -> u64 {
+    ordinary.max(ordinary.saturating_add(extra).min(budget / 100 * 97))
+}
+
+#[cfg(any(windows, test))]
+fn physical_texture_headroom(headroom: [u64; 2], memory: Option<[u64; 4]>, reserve: u64) -> [u64; 2] {
+    let Some([budget, used, ..]) = memory else {
+        return headroom;
+    };
+    if reserve == 0 || budget == 0 {
+        return headroom;
+    }
+    let available = budget.saturating_sub(used).saturating_sub(reserve);
+    headroom.map(|room| room.min(available))
+}
+
+/// Admission headroom for ordinary and recently sampled textures,
+/// respectively. A configured fixed texture limit and local VRAM reserve
+/// apply to both.
+#[cfg(windows)]
+pub(crate) fn texture_headrooms(memory: Option<[u64; 4]>, reserve: u64, extra: u64) -> [u64; 2] {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1916,28 +1941,60 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
+    static PHYSICAL_RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let physical_reserve = *PHYSICAL_RESERVE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_PHYSICAL_RESERVE_MB")
+            .ok()
+            .and_then(|mb| mb.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(1024) << 20
+    });
+    let cap = |headroom| {
+        let capped = physical_texture_headroom(headroom, memory, physical_reserve);
+        #[cfg(feature = "diagnostics")]
+        if capped != headroom && let Some([budget, used, ..]) = memory {
+            static FIRST_CAP: std::sync::Once = std::sync::Once::new();
+            FIRST_CAP.call_once(|| {
+                tracing::info!(
+                    budget_mib = budget >> 20,
+                    used_mib = used >> 20,
+                    reserve_mib = physical_reserve >> 20,
+                    "texture admissions constrained by local VRAM reserve"
+                );
+            });
+        }
+        capped
+    };
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
-        return filled < limit;
+        return cap([limit.saturating_sub(filled); 2]);
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
+    let floor_room = texture_floor_bytes(memory.map(|[budget, ..]| budget)).saturating_sub(filled);
+    if floor_room > reserve {
+        return cap([floor_room; 2]);
     }
-    match memory {
+    cap(match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
             let targets = targets_room_kept();
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept(targets != 0) + targets
-                < room_line(budget)
+            let accounted = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept(targets != 0) + targets;
+            let line = room_line(budget);
+            let ordinary = floor_room.max(line.saturating_sub(accounted));
+            // The pool may allocate a new 64 MiB block to satisfy a slot.
+            // Keep additional physical headroom even if the accounting
+            // discounts existing free ranges in texture blocks.
+            let sampled = sampled_texture_line(budget, line, extra)
+                .saturating_sub(accounted)
+                .min(budget.saturating_sub(used).saturating_sub(128 << 20));
+            [ordinary, ordinary.max(sampled)]
         }
-        None => filled < WITHOUT_BUDGET,
-    }
+        None => [WITHOUT_BUDGET.saturating_sub(filled); 2],
+    })
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -3871,6 +3928,32 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_texture_margin_stops_at_the_admission_ceiling() {
+        let mib = 1 << 20;
+        let budget = 7000 * mib;
+        assert_eq!(sampled_texture_line(budget, 6300 * mib, 96 * mib), 6396 * mib);
+        assert_eq!(sampled_texture_line(budget, 6750 * mib, 96 * mib), 6790 * mib);
+        assert_eq!(sampled_texture_line(budget, 6790 * mib, 96 * mib), 6790 * mib);
+        assert_eq!(sampled_texture_line(budget, 6300 * mib, 0), 6300 * mib);
+    }
+
+    #[test]
+    fn physical_texture_reserve_caps_admission_only_when_local_headroom_is_low() {
+        let mib = 1 << 20;
+        let headroom = [240 * mib, 420 * mib];
+        let reserve = 384 * mib;
+        let safe = Some([7100 * mib, 6100 * mib, 4400 * mib, 0]);
+        let tight = Some([7100 * mib, 6500 * mib, 4400 * mib, 0]);
+        let over = Some([6900 * mib, 7000 * mib, 4400 * mib, 0]);
+        assert_eq!(physical_texture_headroom(headroom, safe, reserve), headroom);
+        assert_eq!(physical_texture_headroom(headroom, tight, reserve), [216 * mib; 2]);
+        assert_eq!(physical_texture_headroom(headroom, over, reserve), [0; 2]);
+        assert_eq!(physical_texture_headroom(headroom, over, 0), headroom);
+        assert_eq!(physical_texture_headroom(headroom, None, reserve), headroom);
+        assert_eq!(physical_texture_headroom(headroom, Some([0; 4]), reserve), headroom);
+    }
     use crate::object::slot;
 
     #[test]

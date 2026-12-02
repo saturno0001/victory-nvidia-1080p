@@ -20,7 +20,11 @@
 //! stored by one dispatch per copy; the others as a copy each.
 
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use crate::shadow::Shadow;
+
+mod arena;
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -74,9 +78,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(super) struct Pass {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
@@ -105,9 +109,10 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 "#;
 
 fn batch_pass(host: &Host) -> Option<&'static Pass> {
-    if !crate::asked_for!("VICTORY_SEND_BATCHED_RUNS") {
-        return None;
-    }
+    crate::asked_for!("VICTORY_SEND_BATCHED_RUNS").then(|| batch_copy_pass(host)).flatten()
+}
+
+pub(super) fn batch_copy_pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| make_pass(host, BATCH_COPY, "victory: changed ranges sent to the card")).as_ref()
 }
@@ -135,8 +140,8 @@ fn make_pass(host: &Host, source: &str, label: &str) -> Option<Pass> {
 }
 
 pub(super) fn prepare_auxiliary(host: &Host) -> windows::core::Result<()> {
-    if crate::asked_for!("VICTORY_SEND_BATCHED_RUNS") {
-        batch_pass(host).ok_or_else(windows::core::Error::empty)?;
+    if crate::asked_for!("VICTORY_SEND_BATCHED_RUNS") || crate::asked_for!("VICTORY_CARD_GATHER_CONSTANTS") {
+        batch_copy_pass(host).ok_or_else(windows::core::Error::empty)?;
     }
     Ok(())
 }
@@ -146,16 +151,44 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    lease: Option<arena::Lease>,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
+impl Memory {
+    fn offset(&self) -> u64 {
+        self.lease.as_ref().map_or(0, arena::Lease::offset)
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded. Each mapping span has one owner.
 unsafe impl Send for Memory {}
+
+const ARENA_BYTES: u64 = 32 << 20;
+
+struct UploadArena {
+    buffer: ID3D12Resource,
+    data: usize,
+    free: Arc<Mutex<arena::FreeRanges>>,
+}
+
+impl UploadArena {
+    fn take(&self, size: u64) -> Option<Memory> {
+        let lease = arena::Lease::take(&self.free, size)?;
+        Some(Memory {
+            buffer: self.buffer.clone(),
+            data: self.data + lease.offset() as usize,
+            size,
+            lease: Some(lease),
+        })
+    }
+}
 
 /// What submissions that have run gave back.
 #[derive(Default)]
 struct Spare {
     buffers: Vec<Memory>,
     pressure_limit: Option<u64>,
+    arena: Option<UploadArena>,
 }
 
 impl Spare {
@@ -163,8 +196,45 @@ impl Spare {
         kept().min(self.pressure_limit.unwrap_or(u64::MAX))
     }
 
+    fn dedicated_limit(&self) -> u64 {
+        self.limit() - if self.arena.is_some() { ARENA_BYTES } else { 0 }
+    }
+
+    fn take_arena(&mut self, host: &Host, size: u64, profile: Option<&AllocationSample>) -> Option<Memory> {
+        if size > ARENA_BYTES / 2 || self.limit() < 2 * ARENA_BYTES {
+            return None;
+        }
+        let created = self.arena.is_none();
+        if created {
+            let started = profile.map(|_| std::time::Instant::now());
+            let (buffer, data) = host.upload_buffer(ARENA_BYTES)?;
+            name(&buffer, || "submission upload arena".into());
+            self.arena = Some(UploadArena { buffer, data: data as usize,
+                free: Arc::new(Mutex::new(arena::FreeRanges::new(ARENA_BYTES))) });
+            let limit = self.dedicated_limit();
+            trim_spare(&mut self.buffers, limit);
+            ALLOCATED.fetch_add(1, Ordering::Relaxed);
+            if let Some((sample, started)) = profile.zip(started) {
+                sample.created.fetch_add(1, Ordering::Relaxed);
+                sample.nanoseconds.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        let taken = self.arena.as_ref()?.take(size);
+        if let Some(sample) = profile {
+            if taken.is_some() {
+                ARENA_HITS.fetch_add(1, Ordering::Relaxed);
+                if !created {
+                    sample.reused.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                ARENA_MISSES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        taken
+    }
+
     fn give_back(&mut self, memory: Memory) {
-        let limit = self.limit();
+        let limit = self.dedicated_limit();
         if memory.size > limit {
             return;
         }
@@ -187,7 +257,11 @@ impl Spare {
             return;
         }
         self.pressure_limit = next;
-        let limit = self.limit();
+        if self.limit() < 2 * ARENA_BYTES {
+            // In-flight leases keep their resource alive through the existing fence.
+            self.arena = None;
+        }
+        let limit = self.dedicated_limit();
         let released = trim_spare(&mut self.buffers, limit);
         if released != 0 {
             tracing::info!(limit_bytes = limit, released_bytes = released, critical, "idle submission uploads trimmed");
@@ -195,7 +269,7 @@ impl Spare {
     }
 }
 
-static SPARE: Mutex<Spare> = Mutex::new(Spare { buffers: Vec::new(), pressure_limit: None });
+static SPARE: Mutex<Spare> = Mutex::new(Spare { buffers: Vec::new(), pressure_limit: None, arena: None });
 
 /// The limit for completed uploads kept for reuse (`VICTORY_SEND_SPARE_MB`).
 /// Submissions still on the queue keep their own memory.
@@ -223,17 +297,35 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+fn upload_capacity(size: u64, compact: bool) -> u64 {
+    let minimum = if compact { 1 << 20 } else { 8 << 20 };
+    size.max(minimum).next_power_of_two()
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    let profile = crate::asked_for!("VICTORY_SEND_PROFILE").then(|| {
+        let rounded_log = u64::BITS - size.saturating_sub(1).leading_zeros();
+        &PROFILE[(rounded_log.saturating_sub(20) as usize).min(PROFILE.len() - 1)]
+    });
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::asked_for!("VICTORY_SEND_ARENA") && !on_card()
+            && let Some(memory) = spare.take_arena(host, size, profile)
+        {
+            return Some(memory);
+        }
         let fit = spare.buffers.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
+            if let Some(sample) = profile {
+                sample.reused.fetch_add(1, Ordering::Relaxed);
+            }
             return Some(spare.buffers.swap_remove(i));
         }
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let started = profile.map(|sample| (sample, std::time::Instant::now()));
+    let size = upload_capacity(size, crate::asked_for!("VICTORY_SEND_COMPACT_POOL"));
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -241,15 +333,23 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     };
     name(&buffer, || "bytes a submission sends up".into());
     ALLOCATED.fetch_add(1, Ordering::Relaxed);
+    if let Some((sample, started)) = started {
+        sample.created.fetch_add(1, Ordering::Relaxed);
+        sample.nanoseconds.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        lease: None,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    if memory.lease.is_some() {
+        return;
+    }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).give_back(memory);
 }
 
@@ -264,18 +364,68 @@ pub(super) fn sweep_idle() {
 }
 
 fn trim_spare(spare: &mut Vec<Memory>, limit: u64) -> u64 {
-    let total: u64 = spare.iter().map(|m| m.size).sum();
+    trim_spare_by_capacity(spare, limit, |memory| memory.size, crate::asked_for!("VICTORY_SEND_KEEP_CLASSES"))
+}
+
+fn trim_spare_by_capacity<T>(spare: &mut Vec<T>, limit: u64, capacity: impl Fn(&T) -> u64, keep_classes: bool) -> u64 {
+    let total: u64 = spare.iter().map(&capacity).sum();
+    if total <= limit {
+        return 0;
+    }
     let mut bytes = total;
-    if bytes > limit {
-        spare.sort_by_key(|m| m.size);
-        while bytes > limit {
-            bytes -= spare.pop().unwrap().size;
+    spare.sort_by_key(&capacity);
+    if keep_classes {
+        // Keep one of each power-of-two capacity up to half the pool limit.
+        // Together these fit, so smaller requests cannot fill every idle slot
+        // and displace the buffers needed by larger recurring uploads.
+        for index in (0..spare.len()).rev() {
+            if bytes <= limit {
+                break;
+            }
+            let size = capacity(&spare[index]);
+            let last_of_size = index == 0 || capacity(&spare[index - 1]) != size;
+            if size <= limit / 2 && last_of_size {
+                continue;
+            }
+            bytes -= size;
+            drop(spare.remove(index));
         }
+    }
+    while bytes > limit {
+        bytes -= capacity(&spare.pop().unwrap());
     }
     total - bytes
 }
 
 static ALLOCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARENA_HITS: AtomicU64 = AtomicU64::new(0);
+static ARENA_MISSES: AtomicU64 = AtomicU64::new(0);
+
+struct AllocationSample {
+    reused: AtomicU64,
+    created: AtomicU64,
+    nanoseconds: AtomicU64,
+}
+
+/// Request sizes in MiB, rounded up: 1, 2, 4, 8, 16, 32, 64, and larger.
+static PROFILE: [AllocationSample; 8] = [const {
+    AllocationSample { reused: AtomicU64::new(0), created: AtomicU64::new(0), nanoseconds: AtomicU64::new(0) }
+}; 8];
+
+pub(super) fn allocation_profile(frames: f64) {
+    if !crate::asked_for!("VICTORY_SEND_PROFILE") {
+        return;
+    }
+    let reused = PROFILE.each_ref().map(|sample| sample.reused.swap(0, Ordering::Relaxed));
+    let created = PROFILE.each_ref().map(|sample| sample.created.swap(0, Ordering::Relaxed));
+    let ns = PROFILE.iter().map(|sample| sample.nanoseconds.swap(0, Ordering::Relaxed)).sum::<u64>();
+    if reused.iter().chain(&created).any(|&count| count != 0) {
+        let allocation_ms = ns as f64 / 1e6 / frames.max(1.0);
+        let arena_hits = ARENA_HITS.swap(0, Ordering::Relaxed);
+        let arena_misses = ARENA_MISSES.swap(0, Ordering::Relaxed);
+        tracing::info!(target: "victory_gpu::upload_profile", frames, ?reused, ?created, allocation_ms, arena_hits, arena_misses, "upload buffer allocations");
+    }
+}
 
 pub(super) fn pool_stats() -> (u64, u64, u64) {
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -294,7 +444,7 @@ struct Copy {
     batch: Option<(u64, u32)>,
 }
 
-const COPY_CHUNK_BYTES: usize = 4096;
+pub(super) const COPY_CHUNK_BYTES: usize = 4096;
 const MIN_BATCH_RUNS: usize = 12;
 
 /// Batch only disjoint, whole-word writes with addressable raw buffer offsets.
@@ -441,12 +591,13 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let offset = self.memory.offset();
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             if copy.batch.is_none() {
                 for &(a, from, n) in &copy.runs {
                     // SAFETY: the caller's; live buffers, ranges inside them.
-                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, offset + from, n as u64) };
                 }
             }
             let mut state = (looked(shadow) || (copy.batch.is_none() && !copy.runs.is_empty())).then_some(dest);
@@ -471,7 +622,7 @@ impl Own {
             }
             if self.copies.iter().any(|copy| copy.batch.is_some()) {
                 let pass = batch_pass(host).expect("batch pipeline prepared before staging");
-                let buffer = self.memory.buffer.GetGPUVirtualAddress();
+                let buffer = self.memory.buffer.GetGPUVirtualAddress() + offset;
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(0, buffer);
@@ -489,7 +640,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress() + offset);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -521,6 +672,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trim_keeps_a_buffer_of_each_regular_size_when_they_fit() {
+        const MIB: u64 = 1 << 20;
+        let mut sizes = [1, 2, 4, 8, 8, 8, 8, 16, 32].map(|size| size * MIB).to_vec();
+        assert_eq!(trim_spare_by_capacity(&mut sizes, 64 * MIB, |size| *size, true), 24 * MIB);
+        assert_eq!(sizes, [1, 2, 4, 8, 16, 32].map(|size| size * MIB));
+        sizes.push(64 * MIB);
+        assert_eq!(trim_spare_by_capacity(&mut sizes, 64 * MIB, |size| *size, true), 64 * MIB);
+        assert_eq!(trim_spare_by_capacity(&mut sizes, 0, |size| *size, true), 63 * MIB);
+        assert!(sizes.is_empty());
+    }
+
+    #[test]
+    fn compact_upload_capacity_fits_small_requests_and_preserves_large_classes() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(upload_capacity(512, false), 8 * MIB);
+        assert_eq!(upload_capacity(512, true), MIB);
+        assert_eq!(upload_capacity(MIB + 1, true), 2 * MIB);
+        assert_eq!(upload_capacity(5 * MIB, true), 8 * MIB);
+        assert_eq!(upload_capacity(9 * MIB, true), 16 * MIB);
+    }
+
+    #[test]
     fn copy_batch_checks_overlaps_alignment_and_dispatch_limits() {
         let mut runs: Vec<_> = (0..MIN_BATCH_RUNS)
             .map(|i| (i * 8192, (i * 8192) as u64, 4100))
@@ -542,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uses a real D3D12 device and runs with VICTORY_SEND_BATCHED_RUNS=1"]
+    #[ignore = "uses a real D3D12 device"]
     fn copy_batch_sends_exact_bytes_alongside_word_scatter() {
         const SIZE: usize = 128 * 1024;
         let host = host().expect("D3D12 device");
@@ -559,9 +732,15 @@ mod tests {
         }
         let shadow = Shadow::send_test_copy(host.uav_buffer(SIZE as u64).unwrap(), &mut data);
         let dirty = [(shadow.clone(), ranges)];
+        let prefix = crate::asked_for!("VICTORY_SEND_ARENA").then(|| memory(host, 512).expect("reserved prefix"));
         let own = take(host, &dirty).expect("upload plan");
-        assert_eq!(own.copies[0].batch.map(|(_, count)| count), Some(24));
+        let expected_batch = crate::asked_for!("VICTORY_SEND_BATCHED_RUNS").then_some(24);
+        assert_eq!(own.copies[0].batch.map(|(_, count)| count), expected_batch);
         assert_eq!(own.copies[0].pairs.1, 3);
+        if let Some(prefix) = &prefix {
+            assert_eq!(own.memory.offset(), 512);
+            assert_eq!(own.memory.buffer.as_raw(), prefix.buffer.as_raw());
+        }
         let read_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let mut readback: Option<ID3D12Resource> = None;
         let list = host.new_list().unwrap();
